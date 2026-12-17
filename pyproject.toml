@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "foldleak"
+dynamic = ["version"]
+description = "Catch data leakage in scikit-learn cross-validation at run time: preprocessing, feature selection or resampling fitted on rows that later serve as test rows."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Panlin Li" }]
+dependencies = ["scikit-learn>=1.6", "numpy>=1.22"]
+keywords = ["scikit-learn", "cross-validation", "data leakage", "machine learning", "chemometrics", "preprocessing", "reproducibility"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+
+[project.optional-dependencies]
+pandas = ["pandas"]
+imbalanced = ["imbalanced-learn"]
+test = ["pytest", "pandas", "imbalanced-learn", "chemotools"]
+
+[project.urls]
+Homepage = "https://github.com/2004lryan/foldleak"
+Issues = "https://github.com/2004lryan/foldleak/issues"
+
+[tool.hatch.version]
+path = "src/foldleak/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/foldleak"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

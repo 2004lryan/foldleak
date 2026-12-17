@@ -1,0 +1,186 @@
+"""Hooks into scikit-learn's model-selection internals.
+
+``check_cv`` is replaced in ``sklearn.model_selection._validation`` and
+``_search``. Every evaluation entry point (``cross_val_score``,
+``cross_validate``, ``cross_val_predict``, ``learning_curve``,
+``validation_curve``, ``permutation_test_score`` and the ``fit`` of
+``GridSearchCV``/``RandomizedSearchCV`` and the halving searches) looks the
+name up there at call time, so the hook works no matter how the user imported
+the entry point. The splitter it returns records the actual splits in the
+parent process and runs the leak analysis before any model is fitted.
+
+``_fit_and_score`` and ``_fit_and_predict`` are replaced so that fits made
+while one split is being trained (in this process) can be checked against that
+split's test rows. The hooks are plain module-level functions: when joblib
+sends them to worker processes they arrive as references to this module,
+where they simply call scikit-learn's original.
+"""
+
+from __future__ import annotations
+
+import inspect
+
+import numpy as np
+
+from . import _fingerprint as fp
+from ._state import LOCAL, STORE
+
+_ORIGINALS: dict = {}
+_SIGNATURES: dict = {}
+
+
+def _validation():
+    from sklearn.model_selection import _validation
+
+    return _validation
+
+
+def _search():
+    from sklearn.model_selection import _search
+
+    return _search
+
+
+def _original(name):
+    orig = _ORIGINALS.get(name)
+    if orig is not None:
+        return orig
+    return getattr(_validation(), name)
+
+
+class _RecordingSplitter:
+    """Delegates to the real splitter; ``split`` also runs the leak analysis."""
+
+    def __init__(self, cv):
+        self._foldleak_cv = cv
+
+    def __getattr__(self, name):
+        if name == "_foldleak_cv":
+            raise AttributeError(name)
+        return getattr(self._foldleak_cv, name)
+
+    def __repr__(self):
+        return repr(self._foldleak_cv)
+
+    def split(self, *args, **kwargs):
+        cv = self._foldleak_cv
+        splits = [(np.asarray(tr), np.asarray(te)) for tr, te in cv.split(*args, **kwargs)]
+        X = args[0] if args else kwargs.get("X")
+        if STORE.enabled and not LOCAL.suspended and not LOCAL.folds and X is not None:
+            from ._analysis import analyze_evaluation
+            from ._findings import LeakageError
+
+            try:
+                analyze_evaluation(X, splits)
+            except LeakageError:
+                raise
+            except Exception:
+                pass
+        return iter(splits)
+
+
+def unwrap_search_cv(est) -> None:
+    """Search estimators keep the splitter as ``_checked_cv_orig``; give them back the real one."""
+    state = getattr(est, "__dict__", None)
+    if state and isinstance(state.get("_checked_cv_orig"), _RecordingSplitter):
+        state["_checked_cv_orig"] = state["_checked_cv_orig"]._foldleak_cv
+
+
+def check_cv(cv=5, y=None, *, classifier=False):
+    real = _original("check_cv")(cv, y, classifier=classifier)
+    if not STORE.enabled or LOCAL.suspended:
+        return real
+    return _RecordingSplitter(real)
+
+
+def _bind(name, args, kwargs):
+    orig = _original(name)
+    sig = _SIGNATURES.get(name)
+    if sig is None:
+        sig = inspect.signature(orig)
+        _SIGNATURES[name] = sig
+    bound = sig.bind_partial(*args, **kwargs)
+    return bound.arguments
+
+
+def _run_in_fold(name, args, kwargs):
+    orig = _original(name)
+    if not STORE.enabled or LOCAL.suspended:
+        return orig(*args, **kwargs)
+    ctx = None
+    try:
+        a = _bind(name, args, kwargs)
+        from ._analysis import fold_context
+
+        ctx = fold_context(a.get("X"), a.get("train"), a.get("test"))
+    except Exception:
+        ctx = None
+    if ctx is None:
+        return orig(*args, **kwargs)
+    LOCAL.folds.append(ctx)
+    try:
+        return orig(*args, **kwargs)
+    finally:
+        LOCAL.folds.pop()
+        fp.clear_cache()
+
+
+def _fit_and_score(*args, **kwargs):
+    return _run_in_fold("_fit_and_score", args, kwargs)
+
+
+def _fit_and_predict(*args, **kwargs):
+    return _run_in_fold("_fit_and_predict", args, kwargs)
+
+
+# (module, attribute, hook, required). Older scikit-learn versions call check_cv from the
+# halving-search module as well; newer ones do not have it there.
+_TARGETS = (
+    ("_validation", "check_cv", check_cv, True),
+    ("_search", "check_cv", check_cv, True),
+    ("_search_successive_halving", "check_cv", check_cv, False),
+    ("_validation", "_fit_and_score", _fit_and_score, True),
+    ("_search", "_fit_and_score", _fit_and_score, True),
+    ("_validation", "_fit_and_predict", _fit_and_predict, True),
+)
+_INSTALLED: list = []
+
+
+def install() -> None:
+    if _INSTALLED:
+        return
+    import importlib
+
+    missing = []
+    for mod_name, attr, hook, required in _TARGETS:
+        try:
+            module = importlib.import_module(f"sklearn.model_selection.{mod_name}")
+        except ImportError:
+            module = None
+        current = getattr(module, attr, None)
+        if current is hook:
+            continue
+        if current is None:
+            if required:
+                missing.append(f"sklearn.model_selection.{mod_name}.{attr}")
+            continue
+        _ORIGINALS.setdefault(attr, current)
+        setattr(module, attr, hook)
+        _INSTALLED.append((module, attr, current, hook))
+    if missing:
+        import warnings
+
+        warnings.warn(
+            "foldleak could not hook " + ", ".join(missing) + "; this scikit-learn version "
+            "is not supported and some checks will not run.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def uninstall() -> None:
+    while _INSTALLED:
+        module, attr, original, hook = _INSTALLED.pop()
+        if getattr(module, attr, None) is hook:
+            setattr(module, attr, original)
+    _ORIGINALS.clear()

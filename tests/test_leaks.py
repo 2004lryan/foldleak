@@ -1,0 +1,498 @@
+"""Leaky scripts must be flagged; the same steps done correctly must not be."""
+
+import warnings
+
+import numpy as np
+import pytest
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_classif, f_regression
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.model_selection import (
+    GridSearchCV,
+    KFold,
+    RandomizedSearchCV,
+    StratifiedKFold,
+    cross_val_predict,
+    cross_val_score,
+    cross_validate,
+    learning_curve,
+    validation_curve,
+)
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import FunctionTransformer, PolynomialFeatures, StandardScaler
+
+import foldleak
+from foldleak.preprocessing import MSC, SNV
+
+KF = KFold(5)
+
+
+def names(findings):
+    return sorted(f.estimator for f in findings)
+
+
+# --------------------------------------------------------------------------- leaky
+
+
+def test_scaler_before_cv(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    (f,) = leak.report()
+    assert f.estimator == "StandardScaler"
+    assert f.kind == "fitted-before-evaluation"
+    assert f.evaluation == "cross_val_score"
+    assert not f.supervised and f.severity == "medium"
+    assert f.n_folds == 5 and len(f.folds) == 5
+    assert all(o.rows_seen == o.test_rows == 12 for o in f.folds)
+    assert f.fitted_at.startswith("test_leaks.py:")
+    assert "make_pipeline(StandardScaler(), Ridge())" in f.fix
+    assert "saw 12 of the 12 rows in test fold 1 (unsupervised)" in f.message
+
+
+def test_pca_before_cv(leak, regression):
+    X, y = regression
+    Xp = PCA(n_components=4).fit_transform(X)
+    cross_val_score(Ridge(), Xp, y, cv=KF)
+    assert names(leak.report()) == ["PCA"]
+
+
+def test_selectkbest_before_cv_is_supervised(leak, classification):
+    X, y = classification
+    Xk = SelectKBest(f_classif, k=5).fit_transform(X, y)
+    cross_val_score(LogisticRegression(), Xk, y, cv=KF)
+    (f,) = leak.report()
+    assert f.estimator == "SelectKBest"
+    assert f.supervised and f.severity == "high"
+    assert "make_pipeline(SelectKBest(k=5), LogisticRegression())" in f.fix
+
+
+def test_scaler_given_y_is_still_unsupervised(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X, y)
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    (f,) = leak.report()
+    assert not f.supervised
+
+
+def test_chain_traces_back_through_every_step(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    Xp = PCA(n_components=6).fit_transform(Xs)
+    Xk = SelectKBest(f_regression, k=3).fit_transform(Xp, y)
+    cross_val_score(Ridge(), Xk, y, cv=KF)
+    found = leak.report()
+    assert names(found) == ["PCA", "SelectKBest", "StandardScaler"]
+    fix = found[0].fix
+    assert (
+        "make_pipeline(StandardScaler(), PCA(n_components=6), "
+        "SelectKBest(k=3, score_func=f_regression), Ridge())" in fix
+    )
+
+
+def test_fit_then_transform(leak, regression):
+    X, y = regression
+    scaler = StandardScaler().fit(X)
+    cross_val_score(Ridge(), scaler.transform(X), y, cv=KF)
+    assert names(leak.report()) == ["StandardScaler"]
+
+
+def test_partial_overlap_is_counted_per_fold(leak, regression):
+    X, y = regression
+    scaler = StandardScaler().fit(X[:30])  # rows 0-29: folds 1, 2 and half of fold 3
+    cross_val_score(Ridge(), scaler.transform(X), y, cv=KF)
+    (f,) = leak.report()
+    assert [(o.fold, o.rows_seen, o.test_rows) for o in f.folds] == [
+        (1, 12, 12),
+        (2, 12, 12),
+        (3, 6, 12),
+    ]
+
+
+def test_msc_before_cv(leak, spectra):
+    X, y = spectra
+    Xm = MSC().fit_transform(X)
+    cross_val_score(Ridge(), Xm, y, cv=KF)
+    assert names(leak.report()) == ["MSC"]
+
+
+def test_gridsearch_on_prescaled_data(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    GridSearchCV(Ridge(), {"alpha": [0.1, 1.0, 10.0]}, cv=KF).fit(Xs, y)
+    (f,) = leak.report()
+    assert f.evaluation == "GridSearchCV.fit"
+    assert "{'ridge__alpha': [0.1, 1.0, 10.0]}" in f.fix
+
+
+def test_randomizedsearch_on_prescaled_data(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    RandomizedSearchCV(Ridge(), {"alpha": [0.1, 1.0, 10.0]}, n_iter=2, cv=KF, random_state=0).fit(
+        Xs, y
+    )
+    (f,) = leak.report()
+    assert f.evaluation == "RandomizedSearchCV.fit"
+
+
+@pytest.mark.parametrize(
+    "run, name",
+    [
+        (lambda X, y: cross_validate(Ridge(), X, y, cv=KF), "cross_validate"),
+        (lambda X, y: cross_val_predict(Ridge(), X, y, cv=KF), "cross_val_predict"),
+        (lambda X, y: learning_curve(Ridge(), X, y, cv=KF, train_sizes=[0.5, 1.0]), "learning_curve"),
+        (
+            lambda X, y: validation_curve(
+                Ridge(), X, y, param_name="alpha", param_range=[0.1, 1.0], cv=KF
+            ),
+            "validation_curve",
+        ),
+    ],
+)
+def test_other_entry_points(leak, regression, run, name):
+    X, y = regression
+    run(StandardScaler().fit_transform(X), y)
+    (f,) = leak.report()
+    assert f.evaluation == name
+
+
+def test_parallel_evaluation_is_still_checked(leak, regression):
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    cross_val_score(Ridge(), Xs, y, cv=KF, n_jobs=2)
+    assert names(leak.report()) == ["StandardScaler"]
+
+
+def test_pipeline_fitted_on_all_rows_then_used(leak, regression):
+    X, y = regression
+    prep = make_pipeline(StandardScaler(), PCA(n_components=5))
+    Xp = prep.fit_transform(X)
+    cross_val_score(Ridge(), Xp, y, cv=KF)
+    assert names(leak.report()) == ["Pipeline"]
+
+
+# --------------------------------------------------------------------------- clean
+
+
+def test_pipeline_inside_cv_is_clean(leak, regression):
+    X, y = regression
+    pipe = make_pipeline(StandardScaler(), PCA(n_components=5), SelectKBest(f_regression, k=3), Ridge())
+    cross_val_score(pipe, X, y, cv=KF)
+    GridSearchCV(pipe, {"ridge__alpha": [0.1, 1.0]}, cv=KF).fit(X, y)
+    cross_val_predict(pipe, X, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_no_preprocessing_is_clean(leak, regression):
+    X, y = regression
+    cross_val_score(Ridge(), X, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_snv_before_cv_is_clean(leak, spectra):
+    X, y = spectra
+    Xs = SNV().fit_transform(X)
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_snv_then_msc_in_pipeline_is_clean(leak, spectra):
+    X, y = spectra
+    Xs = SNV().fit_transform(X)
+    cross_val_score(make_pipeline(MSC(), Ridge()), Xs, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_function_transformer_before_cv_is_clean(leak, regression):
+    X, y = regression
+    Xl = FunctionTransformer(np.log1p).fit_transform(np.abs(X))
+    cross_val_score(Ridge(), Xl, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_learned_but_row_independent_state_is_clean(leak, regression):
+    # PolynomialFeatures stores attributes when fitted, but they depend only on the number
+    # of columns; the re-fit check shows that its output does not depend on the rows.
+    X, y = regression
+    Xp = PolynomialFeatures(degree=2).fit_transform(X)
+    cross_val_score(Ridge(), Xp, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_scaler_fitted_on_other_rows_is_clean(leak, regression):
+    X, y = regression
+    scaler = StandardScaler().fit(X[:30])
+    cross_val_score(Ridge(), scaler.transform(X[30:]), y[30:], cv=KF)
+    assert leak.report() == []
+
+
+def test_unrelated_fit_on_all_rows_is_not_reported(leak, regression):
+    # A model fitted on everything before cross-validation does not change the evaluated data.
+    X, y = regression
+    Ridge().fit(X, y)
+    StandardScaler().fit_transform(X)  # transformed copy that is never evaluated
+    cross_val_score(Ridge(), X, y, cv=KF)
+    assert leak.report() == []
+
+
+# --------------------------------------------------------------------------- duplicates
+
+
+def test_duplicate_rows_in_pipeline_cv_are_clean(leak, regression):
+    X, y = regression
+    Xd = np.vstack([X, X[:20]])  # 20 rows occur twice, so they fall in train and test
+    yd = np.concatenate([y, y[:20]])
+    cross_val_score(make_pipeline(StandardScaler(), Ridge()), Xd, yd, cv=KFold(5, shuffle=True, random_state=0))
+    assert leak.report() == []
+
+
+def test_duplicate_rows_are_counted_once_each(leak, regression):
+    X, y = regression
+    Xd = np.vstack([X, X[:20]])
+    yd = np.concatenate([y, y[:20]])
+    Xs = StandardScaler().fit_transform(Xd)
+    cv = KFold(5, shuffle=True, random_state=0)
+    cross_val_score(Ridge(), Xs, yd, cv=cv)
+    (f,) = leak.report()
+    assert [o.rows_seen for o in f.folds] == [o.test_rows for o in f.folds] == [16] * 5
+
+
+# --------------------------------------------------------------------------- user-defined
+
+
+class ModuleLevelCentering(TransformerMixin, BaseEstimator):
+    """A user transformer defined before foldleak.enable()."""
+
+    def fit(self, X, y=None):
+        self.center_ = np.asarray(X).mean(axis=0)
+        return self
+
+    def transform(self, X):
+        return np.asarray(X) - self.center_
+
+
+def test_user_transformer_defined_before_enable(leak, regression):
+    X, y = regression
+    Xc = ModuleLevelCentering().fit_transform(X)
+    cross_val_score(Ridge(), Xc, y, cv=KF)
+    assert names(leak.report()) == ["ModuleLevelCentering"]
+
+
+def test_user_transformer_defined_after_enable(leak, regression):
+    class LateScaling(TransformerMixin, BaseEstimator):
+        def fit(self, X, y=None):
+            self.scale_ = np.asarray(X).std(axis=0)
+            return self
+
+        def transform(self, X):
+            return np.asarray(X) / self.scale_
+
+    X, y = regression
+    Xs = LateScaling().fit_transform(X)
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    assert names(leak.report()) == ["LateScaling"]
+    cross_val_score(make_pipeline(LateScaling(), Ridge()), X, y, cv=KF)
+    assert len(leak.report()) == 1
+
+
+def test_fit_during_fold_that_peeks_at_all_rows(leak, regression):
+    X, y = regression
+
+    class PeekingRidge(BaseEstimator):
+        def fit(self, X_train, y_train):
+            self.scaler_ = StandardScaler().fit(X)  # uses the global X, not X_train
+            self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
+            return self
+
+        def predict(self, X_new):
+            return self.model_.predict(self.scaler_.transform(X_new))
+
+    cross_val_score(PeekingRidge(), X, y, cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert f.estimator == "StandardScaler"
+    assert f.kind == "fitted-during-evaluation"
+    assert {o.fold for o in f.folds} == {1, 2, 3, 4, 5}
+
+
+# --------------------------------------------------------------------------- pandas
+
+
+def test_pandas_input(leak, regression):
+    pd = pytest.importorskip("pandas")
+    X, y = regression
+    df = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])
+    target = pd.Series(y)
+    scaled = StandardScaler().set_output(transform="pandas").fit_transform(df)
+    assert isinstance(scaled, pd.DataFrame)
+    cross_val_score(Ridge(), scaled, target, cv=KF)
+    assert names(leak.report()) == ["StandardScaler"]
+    leak.clear()
+    cross_val_score(make_pipeline(StandardScaler(), Ridge()), df, target, cv=KF)
+    assert leak.report() == []
+
+
+def test_pandas_and_numpy_rows_share_fingerprints():
+    pd = pytest.importorskip("pandas")
+    from foldleak._fingerprint import fingerprints
+
+    X = np.arange(12, dtype=np.float32).reshape(4, 3)
+    a = fingerprints(X, use_cache=False)
+    b = fingerprints(pd.DataFrame(X.astype(np.float64)), use_cache=False)
+    c = fingerprints(X.tolist(), use_cache=False)
+    assert a.tolist() == b.tolist() == c.tolist()
+    assert len(set(a.tolist())) == 4
+
+
+# --------------------------------------------------------------------------- resampling
+
+
+def test_oversampling_before_cv(leak, classification):
+    pytest.importorskip("imblearn")
+    from imblearn.over_sampling import SMOTE, RandomOverSampler
+
+    X, y = classification
+    keep = np.r_[np.flatnonzero(y == 0), np.flatnonzero(y == 1)[:15]]
+    X, y = X[keep], y[keep]
+    for sampler in (SMOTE(random_state=0), RandomOverSampler(random_state=0)):
+        leak.clear()
+        Xr, yr = sampler.fit_resample(X, y)
+        cross_val_score(LogisticRegression(), Xr, yr, cv=KFold(5, shuffle=True, random_state=0))
+        (f,) = leak.report()
+        assert f.estimator == type(sampler).__name__
+        assert f.kind == "resampled-before-evaluation"
+        assert f.severity == "high"
+        assert "from imblearn.pipeline import make_pipeline" in f.fix
+
+
+def test_oversampling_inside_imblearn_pipeline_is_clean(leak, classification):
+    pytest.importorskip("imblearn")
+    from imblearn.over_sampling import SMOTE
+    from imblearn.pipeline import make_pipeline as imb_pipeline
+
+    X, y = classification
+    keep = np.r_[np.flatnonzero(y == 0), np.flatnonzero(y == 1)[:15]]
+    cross_val_score(
+        imb_pipeline(SMOTE(random_state=0), LogisticRegression()),
+        X[keep],
+        y[keep],
+        cv=StratifiedKFold(5, shuffle=True, random_state=0),
+        error_score="raise",
+    )
+    assert leak.report() == []
+
+
+# --------------------------------------------------------------------------- output modes
+
+
+def test_warn_mode_points_at_the_evaluation_line(regression):
+    X, y = regression
+    foldleak.clear()
+    with foldleak.enable():
+        Xs = StandardScaler().fit_transform(X)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cross_val_score(Ridge(), Xs, y, cv=KF)
+    foldleak.clear()
+    leaks = [w for w in caught if issubclass(w.category, foldleak.LeakageWarning)]
+    assert len(leaks) == 1
+    assert leaks[0].filename == __file__
+    assert "StandardScaler" in str(leaks[0].message)
+
+
+def test_raise_mode(regression):
+    X, y = regression
+    foldleak.clear()
+    try:
+        with foldleak.enable(action="raise"):
+            Xs = StandardScaler().fit_transform(X)
+            with pytest.raises(foldleak.LeakageError) as info:
+                cross_val_score(Ridge(), Xs, y, cv=KF)
+    finally:
+        foldleak.clear()
+    assert info.value.findings[0].estimator == "StandardScaler"
+
+
+def test_verify_off_reports_every_stateful_fit(regression):
+    X, y = regression
+    foldleak.clear()
+    with foldleak.enable(action="record", verify=False):
+        Xp = PolynomialFeatures(degree=2).fit_transform(X)
+        cross_val_score(Ridge(), Xp, y, cv=KF)
+        found = foldleak.report()
+    foldleak.clear()
+    assert names(found) == ["PolynomialFeatures"]
+
+
+def test_invalid_action():
+    with pytest.raises(ValueError):
+        foldleak.enable(action="shout")
+    assert not foldleak.is_enabled()
+
+
+# --------------------------------------------------------------------------- third-party
+
+
+def test_chemotools_transformers(leak, spectra):
+    pytest.importorskip("chemotools")
+    from chemotools.scatter import MultiplicativeScatterCorrection, StandardNormalVariate
+
+    X, y = spectra
+    cross_val_score(Ridge(), StandardNormalVariate().fit_transform(X), y, cv=KF)
+    assert leak.report() == []
+    cross_val_score(make_pipeline(MultiplicativeScatterCorrection(), Ridge()), X, y, cv=KF)
+    assert leak.report() == []
+    Xm = MultiplicativeScatterCorrection().fit_transform(X)
+    cross_val_score(Ridge(), Xm, y, cv=KF)
+    assert names(leak.report()) == ["MultiplicativeScatterCorrection"]
+
+
+# --------------------------------------------------------------------------- more entry points
+
+
+def test_halving_search_and_permutation_test(leak, regression):
+    from sklearn.experimental import enable_halving_search_cv  # noqa: F401
+    from sklearn.model_selection import HalvingGridSearchCV, permutation_test_score
+
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    HalvingGridSearchCV(Ridge(), {"alpha": [0.1, 1.0, 10.0, 100.0]}, cv=3, random_state=0).fit(
+        Xs, y
+    )
+    permutation_test_score(Ridge(), Xs, y, cv=3, n_permutations=3)
+    assert [f.evaluation for f in leak.report()] == [
+        "HalvingGridSearchCV.fit",
+        "permutation_test_score",
+    ]
+
+
+def test_random_projection_with_and_without_seed(leak, regression):
+    from sklearn.random_projection import GaussianRandomProjection
+
+    X, y = regression
+    seeded = GaussianRandomProjection(n_components=5, random_state=0).fit_transform(X)
+    cross_val_score(Ridge(), seeded, y, cv=KF)
+    assert leak.report() == []  # learns nothing from the rows
+    unseeded = GaussianRandomProjection(n_components=5).fit_transform(X)
+    cross_val_score(Ridge(), unseeded, y, cv=KF)
+    assert names(leak.report()) == ["GaussianRandomProjection"]  # cannot be confirmed
+
+
+def test_fit_during_fold_with_threading_backend(leak, regression):
+    from joblib import parallel_backend
+
+    X, y = regression
+
+    class Peeking(BaseEstimator):
+        def fit(self, X_train, y_train):
+            self.scaler_ = StandardScaler().fit(X)
+            self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
+            return self
+
+        def predict(self, X_new):
+            return self.model_.predict(self.scaler_.transform(X_new))
+
+    with parallel_backend("threading", n_jobs=2):
+        cross_val_score(Peeking(), X, y, cv=KF, scoring="r2", n_jobs=2)
+    (f,) = leak.report()
+    assert f.kind == "fitted-during-evaluation" and len(f.folds) == 5
