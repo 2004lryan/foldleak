@@ -32,8 +32,12 @@ Python 3.10 or newer, scikit-learn 1.6 or newer (tested with 1.7 on Python 3.10 
 
 ```python
 import foldleak
-foldleak.enable()      # anywhere before the cross-validation calls
+foldleak.enable()      # at the top of the script, before any preprocessing is fitted
 ```
+
+foldleak only knows about fits made after `enable()`: a scaler fitted before it is invisible, and
+the cross-validation that uses its output is then reported as clean. So call `enable()` first and
+run the whole script, or in a notebook restart the kernel and run all cells.
 
 From then on every `cross_val_score`, `cross_validate`, `cross_val_predict`, `learning_curve`,
 `validation_curve`, `permutation_test_score`, and `fit` of `GridSearchCV`, `RandomizedSearchCV`
@@ -212,6 +216,14 @@ have been used: rows of the classes the resampler grew, never rows of the other 
 - Transformers with randomness and no fixed `random_state` cannot be confirmed stateless by
   re-fitting and are reported if they saw test rows. When a copy cannot be re-fitted, the fit is
   reported.
+- Fits made before `enable()` are not recorded, so a leak through them is not reported, and
+  foldleak gives no sign that anything was missed.
+- Estimators that cross-validate inside their own `fit` are checked only when they do it through
+  one of the checked functions on the data as given: `RidgeCV` and `RidgeClassifierCV` with a
+  `cv` argument run a `GridSearchCV`, and the finding names them (`RidgeCV.fit`). Not checked:
+  `LassoCV`, `ElasticNetCV`, `LarsCV`, `LogisticRegressionCV`, `RFECV`, `CalibratedClassifierCV`,
+  `RidgeCV` without `cv` (efficient leave-one-out), and `SequentialFeatureSelector` (it evaluates
+  column subsets, which break the lineage).
 - Only scikit-learn's own evaluation functions and searches are checked. A hand-written loop
   (`for train, test in KFold(5).split(X): ...`) and a `train_test_split` hold-out are not.
 - Rows that a transformer passed through unchanged are tied to its output object. If that output
@@ -222,11 +234,13 @@ have been used: rows of the classes the resampler grew, never rows of the other 
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
   entry per transformed row; `foldleak.clear()` releases them.
 - Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20
-  candidates, 5 folds) plus one leaky `cross_val_score`, each run in a fresh process, median of 5.
-  On an Apple M1 (8 GB) with Python 3.13.5, scikit-learn 1.10.0 and NumPy 2.5.5, two runs gave
-  instrumented/plain time ratios of 1.05 to 1.12 for 500 x 50, 1.05 to 1.14 for 5,000 x 200, and
-  1.08 to 1.11 for 50,000 x 100 arrays. Leave-one-out and other many-split evaluations of leaky
-  data cost more, because every split is analysed.
+  candidates, 5 folds) plus one leaky `cross_val_score`, each run in a fresh process, median of 5
+  repeats. Six runs on an Apple M1 (8 cores, 8 GB) with Python 3.13.5, scikit-learn 1.10.0 and
+  NumPy 2.5.5 gave these instrumented/plain time ratios: 1.03 to 1.45 for 500 x 50, 0.97 to 1.20
+  for 5,000 x 200, and 1.08 to 1.28 for 50,000 x 100 arrays. Other jobs were running (load
+  average 4 to 10), so the numbers are noisy; expect roughly 1.0 to 1.5 times the plain run time.
+  Leave-one-out and other many-split evaluations of leaky data cost more, because every split is
+  analysed.
 - When an internal step fails (for example an input type it cannot fingerprint), foldleak skips
   that step and emits one `RuntimeWarning` per kind of failure instead of failing silently.
 - Warnings that scikit-learn raises inside an instrumented method may point at foldleak's wrapper
