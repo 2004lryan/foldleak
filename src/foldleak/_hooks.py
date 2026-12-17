@@ -74,8 +74,10 @@ class _RecordingSplitter:
                 analyze_evaluation(X, splits)
             except LeakageError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                from ._errors import internal_error
+
+                internal_error("the leak check of a cross-validation call", exc)
         return iter(splits)
 
 
@@ -113,7 +115,10 @@ def _run_in_fold(name, args, kwargs):
         from ._analysis import fold_context
 
         ctx = fold_context(a.get("X"), a.get("train"), a.get("test"))
-    except Exception:
+    except Exception as exc:
+        from ._errors import internal_error
+
+        internal_error("preparing the check of a fold", exc)
         ctx = None
     if ctx is None:
         return orig(*args, **kwargs)

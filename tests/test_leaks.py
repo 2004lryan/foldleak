@@ -363,6 +363,26 @@ def test_oversampling_before_cv(leak, classification):
         assert f.kind == "resampled-before-evaluation"
         assert f.severity == "high"
         assert "from imblearn.pipeline import make_pipeline" in f.fix
+        if not isinstance(sampler, SMOTE):
+            assert "have copies among the training rows" in f.message
+
+
+def test_smote_counts_only_rows_of_the_oversampled_class(leak):
+    pytest.importorskip("imblearn")
+    from imblearn.over_sampling import SMOTE
+    from sklearn.datasets import make_classification
+
+    X, y = make_classification(n_samples=200, n_features=5, weights=[0.9, 0.1], random_state=0)
+    assert np.bincount(y).tolist() == [179, 21]
+    Xr, yr = SMOTE(random_state=0).fit_resample(X, y)
+    cross_val_score(LogisticRegression(), Xr, yr, cv=StratifiedKFold(5))
+    (f,) = leak.report()
+    # Fold 1 holds the 21 original minority rows (the only possible SMOTE sources) and 36
+    # original majority rows, which SMOTE never used; the other folds hold synthetic test rows
+    # made from minority rows that are in training.
+    assert (f.folds[0].fold, f.folds[0].rows_seen) == (1, 21)
+    assert "21 of the 72 rows in test fold 1 belong to the oversampled class(es)" in f.message
+    assert len(f.folds) == 5
 
 
 def test_oversampling_inside_imblearn_pipeline_is_clean(leak, classification):
@@ -496,3 +516,171 @@ def test_fit_during_fold_with_threading_backend(leak, regression):
         cross_val_score(Peeking(), X, y, cv=KF, scoring="r2", n_jobs=2)
     (f,) = leak.report()
     assert f.kind == "fitted-during-evaluation" and len(f.folds) == 5
+
+
+# --------------------------------------------------------------------------- sparse and text
+
+
+def test_sparse_rows_fingerprint_like_dense():
+    import scipy.sparse as sp
+
+    from foldleak._fingerprint import fingerprints
+
+    D = sp.random(40, 30, density=0.1, format="csr", random_state=0)
+    dense = fingerprints(D.toarray(), use_cache=False).tolist()
+    assert fingerprints(D, use_cache=False).tolist() == dense
+    assert fingerprints(D.tocsc(), use_cache=False).tolist() == dense
+    assert fingerprints(sp.csr_array(D), use_cache=False).tolist() == dense
+
+
+def test_sparse_selectkbest_before_cv(leak):
+    import scipy.sparse as sp
+    from sklearn.feature_selection import chi2
+
+    X = sp.random(100, 300, density=0.05, format="csr", random_state=0)
+    y = np.random.default_rng(0).integers(0, 2, size=100)
+    Xk = SelectKBest(chi2, k=20).fit_transform(X, y)
+    assert sp.issparse(Xk)
+    cross_val_score(LogisticRegression(), Xk, y, cv=KF)
+    (f,) = leak.report()
+    assert f.estimator == "SelectKBest" and f.supervised
+    leak.clear()
+    cross_val_score(make_pipeline(SelectKBest(chi2, k=20), LogisticRegression()), X, y, cv=KF)
+    assert leak.report() == []
+
+
+def _documents():
+    rng = np.random.default_rng(0)
+    words = [f"w{i}" for i in range(300)]
+    docs = [" ".join(rng.choice(words, size=20)) for _ in range(120)]
+    return docs, rng.integers(0, 2, size=120)
+
+
+def test_tfidf_fitted_on_all_documents(leak):
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    docs, y = _documents()
+    Xt = TfidfVectorizer().fit_transform(docs)
+    cross_val_score(LogisticRegression(), Xt, y, cv=KF)
+    (f,) = leak.report()
+    assert f.estimator == "TfidfVectorizer"
+    assert [o.rows_seen for o in f.folds] == [24] * 5
+
+
+def test_text_pipelines_are_clean(leak):
+    from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+
+    docs, y = _documents()
+    cross_val_score(make_pipeline(TfidfVectorizer(), LogisticRegression()), docs, y, cv=KF)
+    cross_val_score(make_pipeline(CountVectorizer(), LogisticRegression()), docs, y, cv=KF)
+    assert leak.report() == []
+
+
+# --------------------------------------------------------------------------- range-based scalers
+
+
+def _extremes_last(n=100, p=2):
+    """Rows sorted so that every column's minimum and maximum lie in the last fold."""
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(n, p))
+    extreme = np.zeros(n, dtype=bool)
+    for j in range(p):
+        extreme[np.argmin(X[:, j])] = extreme[np.argmax(X[:, j])] = True
+    X = np.vstack([X[~extreme], X[extreme]])
+    return X, X @ np.arange(1, p + 1) + rng.normal(size=n)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: __import__("sklearn.preprocessing", fromlist=["x"]).MinMaxScaler(),
+        lambda: __import__("sklearn.preprocessing", fromlist=["x"]).MaxAbsScaler(),
+        lambda: __import__("sklearn.preprocessing", fromlist=["x"]).KBinsDiscretizer(
+            n_bins=5, strategy="uniform", encode="ordinal"
+        ),
+    ],
+    ids=["MinMaxScaler", "MaxAbsScaler", "KBinsDiscretizer"],
+)
+def test_range_scalers_when_fold_1_holds_no_extremes(leak, make):
+    X, y = _extremes_last()
+    first_train = np.arange(20, 100)
+    est = make()
+    full = make().fit(X)
+    part = make().fit(X[first_train])
+    from foldleak._analysis import _values_equal
+    from foldleak._instrument import fitted_state
+
+    assert _values_equal(fitted_state(full), fitted_state(part))  # fold 1 alone shows nothing
+    Xs = est.fit_transform(X)
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    assert names(leak.report()) == [type(est).__name__]
+
+
+# --------------------------------------------------------------------------- rows passed through unchanged
+
+
+def _with_missing(regression):
+    X, y = regression
+    X = X.copy()
+    X[np.random.default_rng(1).random(X.shape) < 0.05] = np.nan
+    return X, y
+
+
+def test_exploratory_copies_do_not_taint_raw_data(regression):
+    from sklearn.feature_selection import VarianceThreshold
+    from sklearn.impute import SimpleImputer
+
+    X, y = _with_missing(regression)
+    Xr, yr = regression
+    foldleak.clear()
+    with foldleak.enable(action="raise"):
+        SimpleImputer().fit_transform(X)  # e.g. for a plot; never evaluated
+        cross_val_score(make_pipeline(SimpleImputer(), Ridge()), X, y, cv=KF)
+        SelectKBest(f_regression, k="all").fit_transform(Xr, yr)
+        cross_val_score(make_pipeline(StandardScaler(), Ridge()), Xr, yr, cv=KF)
+        VarianceThreshold().fit_transform(Xr)
+        cross_val_score(make_pipeline(StandardScaler(), Ridge()), Xr, yr, cv=KF)
+    assert foldleak.report() == []
+    foldleak.clear()
+
+
+def test_imputer_before_cv_counts_unchanged_rows_too(leak, regression):
+    from sklearn.impute import SimpleImputer
+
+    X, y = _with_missing(regression)
+    Xi = SimpleImputer().fit_transform(X)
+    cross_val_score(Ridge(), Xi, y, cv=KF)
+    (f,) = leak.report()
+    assert f.estimator == "SimpleImputer"
+    assert all(o.rows_seen == o.test_rows for o in f.folds)
+
+
+def test_chain_through_unchanged_rows(leak, regression):
+    from sklearn.impute import SimpleImputer
+
+    X, y = _with_missing(regression)
+    Xs = StandardScaler().fit_transform(SimpleImputer().fit_transform(X))
+    cross_val_score(Ridge(), Xs, y, cv=KF)
+    (imp, sc) = leak.report()
+    assert (imp.estimator, sc.estimator) == ("SimpleImputer", "StandardScaler")
+    assert all(o.rows_seen == o.test_rows for o in imp.folds)
+
+
+# --------------------------------------------------------------------------- internal failures
+
+
+def test_internal_failure_warns_once(leak, regression, monkeypatch):
+    from foldleak import _errors, _fingerprint
+
+    def broken(X):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(_fingerprint, "_compute", broken)
+    monkeypatch.setattr(_errors, "_REPORTED", set())
+    X, y = regression
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        StandardScaler().fit_transform(X)
+        StandardScaler().fit_transform(X)
+    runtime = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(runtime) == 1 and "fingerprinting a ndarray" in str(runtime[0].message)

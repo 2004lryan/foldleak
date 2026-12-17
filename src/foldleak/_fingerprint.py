@@ -5,7 +5,8 @@ float64 array, so the same values give the same fingerprint whether they come
 from a float32 or float64 NumPy array, a pandas DataFrame or a list. Negative
 zero is folded into zero and every NaN into one NaN. Non-numeric tables
 (strings, categories) are hashed with pandas, sparse matrices by their
-non-zero entries, and 1-D sequences of strings element by element.
+non-zero entries (giving the same fingerprint as the dense row), and 1-D
+sequences of strings element by element.
 
 Fingerprints are only compared within one Python process. Numeric rows are
 hashed with a vectorised 64-bit multiply-and-sum hash (see ``_hash_rows``);
@@ -28,10 +29,15 @@ def clear_cache() -> None:
 
 
 def _signature(X: Any) -> tuple:
-    shape = getattr(X, "shape", None)
     if isinstance(X, np.ndarray):
         return ("nd", X.shape, X.dtype.str, X.__array_interface__["data"][0], X.strides)
-    return (type(X).__name__, shape, len(X) if hasattr(X, "__len__") else None)
+    shape = getattr(X, "shape", None)
+    if shape is not None:
+        return (type(X).__name__, tuple(shape), getattr(X, "nnz", None))
+    try:
+        return (type(X).__name__, None, len(X))
+    except TypeError:
+        return (type(X).__name__, None, None)
 
 
 def take_rows(X: Any, idx: np.ndarray) -> Any:
@@ -96,12 +102,36 @@ def _hash_rows(arr: np.ndarray) -> np.ndarray:
         for lo in range(0, n, step):
             block = bits[lo : lo + step]
             out[lo : lo + step] += (block * mult).sum(axis=1, dtype=np.uint64)
+    return _mix(out)
+
+
+def _mix(out: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore"):
         out ^= out >> np.uint64(33)
         out *= _MIX1
         out ^= out >> np.uint64(33)
         out *= _MIX2
         out ^= out >> np.uint64(33)
     return out.view(np.int64)
+
+
+def _hash_sparse(X) -> np.ndarray:
+    """Same hash as ``_hash_rows`` on the dense rows, computed from the non-zero entries only.
+
+    Zeros contribute nothing to the multiply-and-sum, so summing over the
+    stored entries gives exactly the dense row's sum.
+    """
+    csr = X.tocsr(copy=True)
+    csr.sum_duplicates()
+    n, width = csr.shape
+    data = _numeric(np.asarray(csr.data)).view(np.uint64)
+    mult = _multipliers(max(width, 1))
+    indptr = np.asarray(csr.indptr, dtype=np.intp)
+    with np.errstate(over="ignore"):
+        products = data * mult[np.asarray(csr.indices, dtype=np.intp)]
+        csum = np.concatenate([np.zeros(1, dtype=np.uint64), np.cumsum(products, dtype=np.uint64)])
+        out = csum[indptr[1:]] - csum[indptr[:-1]] + np.uint64(width)
+    return _mix(out.astype(np.uint64, copy=False))
 
 
 def _numeric(arr: np.ndarray) -> np.ndarray:
@@ -134,16 +164,7 @@ def _compute(X: Any) -> np.ndarray | None:
 
     # scipy sparse matrices and arrays
     if hasattr(X, "tocsr") and hasattr(X, "nnz"):
-        csr = X.tocsr(copy=True).astype(np.float64)
-        csr.sum_duplicates()
-        csr.eliminate_zeros()
-        csr.sort_indices()
-        out = np.empty(csr.shape[0], dtype=np.int64)
-        for i in range(csr.shape[0]):
-            lo, hi = csr.indptr[i], csr.indptr[i + 1]
-            data = _numeric(csr.data[lo:hi])
-            out[i] = hash(csr.indices[lo:hi].astype(np.int64).tobytes() + data.tobytes())
-        return out
+        return _hash_sparse(X)
 
     if isinstance(X, (str, bytes, dict)):
         return None
@@ -183,7 +204,10 @@ def fingerprints(X: Any, use_cache: bool = True) -> np.ndarray | None:
             return hit[2]
     try:
         fps = _compute(X)
-    except Exception:
+    except Exception as exc:
+        from ._errors import internal_error
+
+        internal_error(f"fingerprinting a {type(X).__name__}", exc)
         return None
     if fps is None:
         return None

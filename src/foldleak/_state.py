@@ -46,7 +46,8 @@ class FitRecord:
     X: Any = None
     y: Any = None
     n_created: int = 0
-    verified: tuple | None = None  # (data_dependent, y_dependent)
+    sources: Counter | None = None  # resamplers: input rows of the classes that were grown
+    cache: dict = field(default_factory=dict)  # results of the re-fit checks
 
 
 @dataclass
@@ -87,6 +88,9 @@ class Store:
     findings: list = field(default_factory=list)
     finding_index: dict = field(default_factory=dict)
     evaluations: "OrderedDict[int, EvalContext]" = field(default_factory=OrderedDict)
+    # id(output object) -> (weak reference, {fingerprint: record ids}) for rows that passed
+    # through those fitted objects unchanged; valid only while that very object is alive.
+    passthrough: dict = field(default_factory=dict)
     counter: Any = field(default_factory=lambda: itertools.count(1))
 
     def clear(self) -> None:
@@ -97,6 +101,7 @@ class Store:
             self.findings.clear()
             self.finding_index.clear()
             self.evaluations.clear()
+            self.passthrough.clear()
 
     def next_id(self) -> int:
         return next(self.counter)
@@ -117,6 +122,30 @@ class Store:
         if target is not obj:
             return None
         return self.records.get(rec_id)
+
+    def set_passthrough(self, obj, mapping: dict) -> None:
+        if not mapping:
+            return
+        try:
+            ref = weakref.ref(obj)
+        except TypeError:
+            return
+        key = id(obj)
+        with self.lock:
+            self.passthrough[key] = (ref, mapping)
+        weakref.finalize(obj, self._drop_passthrough, key, ref)
+
+    def _drop_passthrough(self, key, ref) -> None:
+        with self.lock:
+            entry = self.passthrough.get(key)
+            if entry is not None and entry[0] is ref:
+                del self.passthrough[key]
+
+    def passthrough_for(self, obj) -> dict:
+        entry = self.passthrough.get(id(obj))
+        if entry is None or entry[0]() is not obj:
+            return {}
+        return entry[1]
 
     def remember_evaluation(self, ctx: EvalContext) -> None:
         with self.lock:

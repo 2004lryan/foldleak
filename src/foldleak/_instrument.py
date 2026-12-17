@@ -23,6 +23,7 @@ import numpy as np
 
 from . import _fingerprint as fp
 from ._callsite import user_call_site
+from ._errors import internal_error
 from ._state import LOCAL, SHAPE_ONLY_ATTRIBUTES, STORE, SYNTHETIC, FitRecord
 
 METHODS = ("fit", "fit_transform", "transform", "fit_resample")
@@ -140,35 +141,56 @@ def _dispatch(name, est, bound, args, kwargs):
 
 def _transform_top(est, bound, args, kwargs):
     X = _arg(args, kwargs, 0, "X")
-    try:
-        in_fps = fp.fingerprints(X)
-    except Exception:
-        in_fps = None
+    in_fps = fp.fingerprints(X)
     out = _call_nested(bound, args, kwargs)
     if in_fps is not None:
         try:
             rec = STORE.record_for(est)
-            add_edges(rec.id if rec is not None else None, in_fps, out)
-        except Exception:
-            pass
+            add_edges(rec.id if rec is not None else None, in_fps, X, out)
+        except Exception as exc:
+            internal_error("recording the lineage of a transform", exc)
     return out
 
 
-def add_edges(rec_id, in_fps, out) -> None:
+def add_edges(rec_id, in_fps, X, out) -> None:
+    """Link each changed output row to its input row; remember unchanged rows by object.
+
+    A row that a transformer passes through unchanged (an imputer on a row
+    without missing values, a selector that keeps every column) has the same
+    fingerprint before and after. Linking it to itself would make the raw
+    data look as if it had passed through the transformer, so such rows are
+    recorded only for the output object itself (see ``Store.passthrough``)
+    and count only when that very object, or data derived from it by further
+    instrumented steps, is evaluated.
+    """
     out_fps = fp.fingerprints(out, use_cache=False)
     if out_fps is None or len(out_fps) != len(in_fps):
         return
+    carried = STORE.passthrough_for(X)
+    unchanged: dict = {}
     with STORE.lock:
         edges = STORE.edges
         for o, i in zip(out_fps.tolist(), in_fps.tolist()):
-            if rec_id is None and (o == i or i not in edges):
+            via = carried.get(i, ())
+            if o == i:
+                recs = set(via)
+                if rec_id is not None:
+                    recs.add(rec_id)
+                if recs:
+                    unchanged[o] = unchanged.get(o, frozenset()) | frozenset(recs)
+                continue
+            if rec_id is not None or i in edges:
                 # An object without a fit record (fitted before enable() or inside another
                 # object's fit) only matters for continuing an existing lineage.
-                continue
-            edges.setdefault(o, set()).add((rec_id, i))
+                edges.setdefault(o, set()).add((rec_id, i))
+            for r in via:
+                edges.setdefault(o, set()).add((r, i))
+    if out is not X:
+        STORE.set_passthrough(out, unchanged)
 
 
-def _add_resample_edges(rec: FitRecord, in_fps, X_res) -> None:
+def _add_resample_edges(rec: FitRecord, X, y, out) -> None:
+    X_res = out[0]
     out_fps = fp.fingerprints(X_res, use_cache=False)
     if out_fps is None:
         return
@@ -178,26 +200,40 @@ def _add_resample_edges(rec: FitRecord, in_fps, X_res) -> None:
     for f, c in out_counter.items():
         created += c if f not in in_counter else max(0, c - in_counter[f])
     rec.n_created = created
+    rec.sources = _oversampled_rows(rec.fps, y, out[1] if len(out) > 1 else None)
+    carried = STORE.passthrough_for(X)
     with STORE.lock:
         for o in out_counter:
             STORE.edges.setdefault(o, set()).add((rec.id, o if o in in_counter else SYNTHETIC))
+    STORE.set_passthrough(X_res, {o: carried[o] for o in out_counter if o in carried})
+
+
+def _oversampled_rows(in_fps, y, y_res) -> Counter:
+    """Input rows of the classes whose count grew: the only rows new rows can be made from."""
+    if y is None or y_res is None:
+        return Counter(in_fps.tolist())
+    y_in = np.asarray(y)
+    before = Counter(y_in.tolist())
+    after = Counter(np.asarray(y_res).tolist())
+    grown = {c for c, n in after.items() if n > before.get(c, 0)}
+    if not grown:
+        return Counter()
+    mask = np.fromiter((v in grown for v in y_in.tolist()), dtype=bool, count=len(y_in))
+    return Counter(in_fps[mask].tolist())
 
 
 def _fit_top(name, est, bound, args, kwargs):
     X = _arg(args, kwargs, 0, "X")
     y = _arg(args, kwargs, 1, "y")
     site = user_call_site(sys._getframe(1))
-    try:
-        in_fps = fp.fingerprints(X)
-    except Exception:
-        in_fps = None
+    in_fps = fp.fingerprints(X)
     out = _call_nested(bound, args, kwargs)
     if in_fps is None:
         return out
     try:
         _record_fit(name, est, X, y, in_fps, out, site)
-    except Exception:
-        pass
+    except Exception as exc:
+        internal_error(f"recording a {name} of {type(est).__name__}", exc)
     return out
 
 
@@ -213,7 +249,7 @@ def _record_fit(name, est, X, y, in_fps, out, site):
 
             template = clone(est)
         except Exception:
-            template = None
+            template = None  # not clonable: reported without the re-fit check
     rec = FitRecord(
         id=STORE.next_id(),
         seq=STORE.next_id(),
@@ -234,9 +270,9 @@ def _record_fit(name, est, X, y, in_fps, out, site):
         STORE.records[rec.id] = rec
         STORE.set_record_for(est, rec)
     if name == "fit_transform":
-        add_edges(rec.id, in_fps, out)
+        add_edges(rec.id, in_fps, X, out)
     elif is_sampler and isinstance(out, tuple) and out:
-        _add_resample_edges(rec, in_fps, out[0])
+        _add_resample_edges(rec, X, y, out)
 
 
 _SAMPLE = 32
@@ -273,21 +309,21 @@ def _fit_in_fold(name, est, bound, args, kwargs):
     try:
         if _needs_full_check(ctx, X):
             in_fps = fp.fingerprints(X)
-    except Exception:
-        in_fps = None
+    except Exception as exc:
+        internal_error("screening a fit inside a fold", exc)
     site = user_call_site(sys._getframe(1)) if in_fps is not None else None
     y = _arg(args, kwargs, 1, "y")
     out = _call_nested(bound, args, kwargs)
     if in_fps is not None:
+        from ._analysis import check_fit_in_fold
+        from ._findings import LeakageError
+
         try:
-            from ._analysis import check_fit_in_fold
-
             check_fit_in_fold(ctx, name, est, in_fps, y is not None, site)
+        except LeakageError:
+            raise
         except Exception as exc:
-            from ._findings import LeakageError
-
-            if isinstance(exc, LeakageError):
-                raise
+            internal_error("checking a fit inside a fold", exc)
     return out
 
 

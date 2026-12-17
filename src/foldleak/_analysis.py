@@ -112,19 +112,33 @@ def _leaked(F: Counter, a_test: Counter, a_train: Counter) -> int:
     return total
 
 
-def _resample_overlap(F: Counter, a_test: Counter, a_train: Counter) -> int:
-    """Test rows whose values were used to make training rows of this split."""
-    if a_train.get(SYNTHETIC, 0) > 0:
-        return sum(min(n, F.get(f, 0)) for f, n in a_test.items() if f is not SYNTHETIC)
-    total = 0
+def _resample_overlap(rec, a_test: Counter, a_train: Counter) -> tuple[int, int, int]:
+    """For a resampler in the lineage, count three ways a split's test rows are tied to training.
+
+    Returns (test rows with resampler-made copies among the training rows,
+    test rows of the oversampled classes while training holds synthetic rows,
+    synthetic test rows while training holds rows of the oversampled classes).
+    Which input rows a synthetic row was interpolated from is not recorded, so
+    the last two count rows that could have been involved: rows of the
+    classes the resampler grew.
+    """
+    sources = rec.sources if rec.sources is not None else rec.counter
+    n_synth_train = a_train.get(SYNTHETIC, 0)
+    train_sources = sum(
+        min(n, sources.get(f, 0)) for f, n in a_train.items() if f is not SYNTHETIC
+    )
+    copies = possible = 0
     for f, n_test in a_test.items():
         if f is SYNTHETIC:
             continue
         n_train = a_train.get(f, 0)
-        excess = n_train + n_test - F.get(f, 0)
-        if n_train > 0 and excess > 0:
-            total += min(n_test, excess)
-    return total
+        excess = n_train + n_test - rec.counter.get(f, 0)
+        dup = min(n_test, excess) if n_train > 0 and excess > 0 else 0
+        src = min(n_test, sources.get(f, 0)) if n_synth_train > 0 else 0
+        copies += dup
+        possible += max(0, min(n_test, max(dup, src)) - dup)
+    synthetic_test = a_test.get(SYNTHETIC, 0) if train_sources > 0 else 0
+    return copies, possible, synthetic_test
 
 
 # --------------------------------------------------------------------------- verification
@@ -197,22 +211,7 @@ def _fit_state(template, X, y):
     return fitted_state(est)
 
 
-def _verify(rec, remove: Counter):
-    """Re-fit copies of the transformer to see whether what it learns depends on the rows (and y).
-
-    One copy is fitted on all rows the original saw, one on the training rows
-    of the most affected split. If their learned attributes are equal, the fit
-    learned nothing from the rows (for example PolynomialFeatures, which only
-    records the number of columns) and nothing is reported. If ``y`` was
-    passed, a third copy is fitted with ``y`` shuffled to tell supervised from
-    unsupervised fits. Returns (data_dependent, y_dependent); when a copy
-    cannot be fitted the answer is the conservative (True, y was passed).
-    """
-    if rec.verified is not None:
-        return rec.verified
-    conservative = (True, rec.y_passed)
-    if not STORE.verify or rec.template is None or rec.X is None:
-        return conservative
+def _keep_rows(rec, remove: Counter) -> np.ndarray:
     left = Counter(remove)
     keep = []
     for j, f in enumerate(rec.fps.tolist()):
@@ -220,37 +219,69 @@ def _verify(rec, remove: Counter):
             left[f] -= 1
         else:
             keep.append(j)
-    if not keep:
+    return np.asarray(keep, dtype=np.intp)
+
+
+def _verify(rec, removals: list):
+    """Re-fit copies of the transformer to see whether what it learns depends on the rows (and y).
+
+    One copy is fitted on all rows the original saw; then, split by split (every
+    split whose test rows the fit saw), one copy on that split's training rows
+    only, stopping at the first split where the learned attributes differ. If
+    they are equal for every split, the fit learned nothing from the test rows
+    (for example PolynomialFeatures, which only records the number of columns)
+    and nothing is reported. If ``y`` was passed, a copy fitted with ``y``
+    shuffled tells supervised from unsupervised fits. Returns (data_dependent,
+    y_dependent); when a copy cannot be fitted the answer is the conservative
+    (True, y was passed).
+    """
+    conservative = (True, rec.y_passed)
+    if not STORE.verify or rec.template is None or rec.X is None:
         return conservative
-    keep_arr = np.asarray(keep)
+    cache = rec.cache
     saved = LOCAL.suspended
     LOCAL.suspended = True
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            full = _fit_state(rec.template, rec.X, rec.y)
-            part = _fit_state(rec.template, _take(rec.X, keep_arr), _take(rec.y, keep_arr))
-            if _values_equal(full, part):
-                result = (False, False)
-            elif not rec.y_passed:
-                result = (True, False)
-            else:
+            if "full" not in cache:
+                cache["full"] = _fit_state(rec.template, rec.X, rec.y)
+            full = cache["full"]
+            dependent = False
+            for remove in removals:
+                key = frozenset(remove.items())
+                if key not in cache:
+                    keep = _keep_rows(rec, remove)
+                    if len(keep) == 0:
+                        cache[key] = True
+                    else:
+                        part = _fit_state(
+                            rec.template, _take(rec.X, keep), _take(rec.y, keep)
+                        )
+                        cache[key] = not _values_equal(full, part)
+                if cache[key]:
+                    dependent = True
+                    break
+            if not dependent:
+                return (False, False)
+            if not rec.y_passed:
+                return (True, False)
+            if "y" not in cache:
                 again = _fit_state(rec.template, rec.X, rec.y)
                 if not _values_equal(full, again):
-                    result = (True, True)  # not deterministic: cannot tell, assume y matters
+                    cache["y"] = True  # not deterministic: cannot tell, assume y matters
                 else:
                     perm = np.random.default_rng(0).permutation(len(rec.fps))
                     shuffled = _take(rec.y, perm)
                     if hasattr(shuffled, "set_axis") and hasattr(rec.y, "index"):
                         shuffled = shuffled.set_axis(rec.y.index)
                     other = _fit_state(rec.template, rec.X, shuffled)
-                    result = (True, not _values_equal(full, other))
+                    cache["y"] = not _values_equal(full, other)
+            return (True, cache["y"])
     except Exception:
-        result = conservative
+        return conservative
     finally:
         LOCAL.suspended = saved
-    rec.verified = result
-    return result
 
 
 # --------------------------------------------------------------------------- fixes
@@ -341,12 +372,19 @@ def analyze_evaluation(X, splits) -> None:
     with STORE.lock:
         edges = dict(STORE.edges)
         records = dict(STORE.records)
-    if not edges:
+    passthrough = STORE.passthrough_for(X)
+    if not edges and not passthrough:
         return
     memo: dict = {}
     by_fp = {}
     for f in set(fps.tolist()):
-        by_fp[f] = _ancestors(f, edges, memo, set())
+        anc = _ancestors(f, edges, memo, set())
+        via = passthrough.get(f)
+        if via:
+            anc = {r: set(s) for r, s in anc.items()}
+            for r in via:
+                anc.setdefault(r, set()).add(f)
+        by_fp[f] = anc
     row_anc = [by_fp[f] for f in fps.tolist()]
     involved = set()
     for anc in by_fp.values():
@@ -355,28 +393,33 @@ def analyze_evaluation(X, splits) -> None:
     if not recs:
         return
     chain = sorted(recs, key=lambda r: r.seq)
-    candidates = [r for r in recs if not r.stateless]
+    candidates = [r for r in recs if not r.stateless and not (r.is_sampler and r.n_created == 0)]
     if not candidates:
         return
     cand_ids = [r.id for r in candidates]
 
     per_rec: dict = {r.id: [] for r in candidates}
-    removal: dict = {}
+    removals: dict = {r.id: [] for r in candidates}
+    details: dict = {}
     for k, (train, test) in enumerate(splits, start=1):
         a_test = _per_fold_counts(row_anc, test, cand_ids)
         a_train = _per_fold_counts(row_anc, train, cand_ids)
         for rec in candidates:
             if rec.is_sampler:
-                if rec.n_created == 0:
-                    continue
-                seen = _resample_overlap(rec.counter, a_test[rec.id], a_train[rec.id])
+                copies, possible, synth_test = _resample_overlap(
+                    rec, a_test[rec.id], a_train[rec.id]
+                )
+                seen = copies + possible + synth_test
+                detail = (copies, possible, synth_test, a_train[rec.id].get(SYNTHETIC, 0))
             else:
                 seen = _leaked(rec.counter, a_test[rec.id], a_train[rec.id])
+                detail = None
             seen = min(seen, len(test))
             if seen > 0:
                 per_rec[rec.id].append(FoldOverlap(k, seen, len(test)))
-                if rec.id not in removal or seen > removal[rec.id][0]:
-                    removal[rec.id] = (seen, _removal(rec, a_test[rec.id], a_train[rec.id]))
+                details.setdefault(rec.id, detail)
+                if not rec.is_sampler:
+                    removals[rec.id].append(_removal(rec, a_test[rec.id], a_train[rec.id]))
 
     sampler_in_chain = any(r.is_sampler for r in chain)
     new = []
@@ -387,17 +430,34 @@ def analyze_evaluation(X, splits) -> None:
         if rec.is_sampler:
             supervised = True
         else:
-            dependent, y_dependent = _verify(rec, removal[rec.id][1])
+            dependent, y_dependent = _verify(rec, removals[rec.id])
             if not dependent:
                 continue
             supervised = y_dependent if STORE.verify else rec.y_passed
         first = folds[0]
         if rec.is_sampler:
+            copies, possible, synth_test, n_synth = details[rec.id]
+            parts = []
+            if copies:
+                parts.append(
+                    f"{copies} of the {first.test_rows} rows in test fold {first.fold} have copies "
+                    "among the training rows of that split"
+                )
+            if possible:
+                parts.append(
+                    f"{possible} of the {first.test_rows} rows in test fold {first.fold} belong to "
+                    f"the oversampled class(es) and could have been used to make the {n_synth} "
+                    "synthetic training rows of that split"
+                )
+            if synth_test:
+                parts.append(
+                    f"{synth_test} of the {first.test_rows} rows in test fold {first.fold} are "
+                    "synthetic rows that could have been made from training rows of that split"
+                )
             what = (
                 f"{rec.cls_name} resampled at {rec.site.short} created {rec.n_created} rows "
-                f"from all {len(rec.fps)} rows it saw; {first.rows_seen} of the "
-                f"{first.test_rows} rows in test fold {first.fold} were used to create "
-                "training rows of that split (supervised: resampling uses y)"
+                f"from the {len(rec.fps)} rows it saw; " + "; ".join(parts)
+                + " (supervised: resampling uses y)"
             )
             kind = "resampled-before-evaluation"
         else:
