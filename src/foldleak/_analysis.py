@@ -31,11 +31,41 @@ _ENTRY_FUNCTIONS = frozenset(
 
 
 class _Entry:
-    def __init__(self, name, estimator, search, site):
+    def __init__(self, name, estimator, search, site, wrapper=None):
         self.name = name
         self.estimator = estimator
         self.search = search
         self.site = site
+        self.wrapper = wrapper  # a scikit-learn estimator that ran the search inside its fit
+
+
+# Modules whose fit only passes data on (pipelines, composition, the fit decorator).
+_PASS_ON_MODULES = ("sklearn.model_selection", "sklearn.pipeline", "sklearn.compose", "sklearn.base")
+
+
+def _wrapping_estimator(frame):
+    """The innermost scikit-learn estimator whose fit (outside ``frame``) started the search.
+
+    For example RidgeCV(cv=5).fit runs a GridSearchCV internally; the finding
+    should name RidgeCV, the estimator the user called.
+    """
+    from sklearn.base import BaseEstimator
+
+    f = frame.f_back
+    while f is not None:
+        module = f.f_globals.get("__name__", "") or ""
+        if (
+            module.startswith("sklearn.")
+            and not module.startswith(_PASS_ON_MODULES)
+            and f.f_code.co_name == "fit"
+        ):
+            obj = f.f_locals.get("self")
+            if isinstance(obj, BaseEstimator):
+                return obj
+        if not module.startswith(("sklearn", "foldleak")):
+            return None
+        f = f.f_back
+    return None
 
 
 def _find_entry() -> _Entry:
@@ -58,6 +88,9 @@ def _find_entry() -> _Entry:
     if found is None:
         return _Entry("cross-validation", None, None, user_call_site(frame))
     name, estimator, search, f = found
+    wrapper = _wrapping_estimator(f)
+    if wrapper is not None:
+        return _Entry(f"{type(wrapper).__name__}.fit", estimator, search, user_call_site(f), wrapper)
     return _Entry(name, estimator, search, user_call_site(f))
 
 
@@ -310,7 +343,10 @@ def _suggest_fix(chain, entry: _Entry, sampler: bool) -> str:
     module = "imblearn.pipeline" if sampler else "sklearn.pipeline"
     lines = [f"from {module} import make_pipeline"]
     names = ", ".join(dict.fromkeys(r.cls_name for r in chain))
-    if entry.search is not None:
+    if entry.wrapper is not None:
+        wrapped = f"make_pipeline({', '.join(steps + [_compact(entry.wrapper)])})"
+        lines.append(f"{wrapped}.fit(X, y)")
+    elif entry.search is not None:
         search = entry.search
         grid_attr = "param_grid" if hasattr(search, "param_grid") else "param_distributions"
         grid = getattr(search, grid_attr, None)

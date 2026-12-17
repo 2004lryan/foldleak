@@ -684,3 +684,24 @@ def test_internal_failure_warns_once(leak, regression, monkeypatch):
         StandardScaler().fit_transform(X)
     runtime = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(runtime) == 1 and "fingerprinting a ndarray" in str(runtime[0].message)
+
+
+def test_search_inside_an_estimator_is_named_after_it(leak, regression):
+    from sklearn.linear_model import RidgeCV
+
+    X, y = regression
+    Xs = StandardScaler().fit_transform(X)
+    RidgeCV(alphas=[0.1, 1.0, 10.0], cv=5).fit(Xs, y)
+    (f,) = leak.report()
+    assert f.evaluation == "RidgeCV.fit"
+    assert "make_pipeline(StandardScaler(), RidgeCV(alphas=[0.1, 1.0, 10.0], cv=5)).fit(X, y)" in f.fix
+
+
+def test_fits_before_enable_are_not_seen(regression):
+    X, y = regression
+    foldleak.clear()
+    Xs = StandardScaler().fit_transform(X)  # before enable(): invisible, as documented
+    with foldleak.enable(action="record"):
+        cross_val_score(Ridge(), Xs, y, cv=KF)
+        assert foldleak.report() == []
+    foldleak.clear()

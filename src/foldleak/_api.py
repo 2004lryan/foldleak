@@ -22,6 +22,9 @@ class _Session:
 def enable(action: str = "warn", verify: bool = True) -> _Session:
     """Start recording fits and checking cross-validation splits.
 
+    Only fits made after this call are recorded, so call it before any
+    preprocessing is fitted (at the top of the script).
+
     Args:
         action: ``"warn"`` emits a :class:`LeakageWarning` per finding,
             ``"raise"`` raises :class:`LeakageError` from the evaluation call,
