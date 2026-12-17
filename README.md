@@ -140,13 +140,19 @@ foldleak stores one fingerprint per input row, whether `y` was passed, the class
 your code that made the call (the first stack frame outside scikit-learn, NumPy, pandas, SciPy,
 joblib, imbalanced-learn and installed packages). A row fingerprint is a 64-bit hash of the row
 after conversion to a contiguous float64 array, so a NumPy row, a pandas row and a list with the
-same values match; non-numeric tables are hashed with pandas, sparse rows by their non-zero
-entries.
+same values match. A sparse row is hashed from its non-zero entries and gets the same
+fingerprint as the dense row, so `SelectKBest(chi2)` on a sparse matrix and `TfidfVectorizer`
+output are traced. Non-numeric tables are hashed with pandas, and text documents (the input of
+`TfidfVectorizer`, `CountVectorizer`) one string at a time.
 
 **Lineage.** When a fitted transformer transforms data, each output row's fingerprint is linked
-to its input row's fingerprint and to the fit record of the transformer. `fit_resample` links
-copied rows to themselves and marks new rows as synthetic. Chains (scale, then PCA, then select)
-are followed back step by step.
+to its input row's fingerprint and to the fit record of the transformer. Chains (scale, then PCA,
+then select) are followed back step by step. A row that comes out unchanged (an imputer on a row
+with no missing value, `VarianceThreshold` or `SelectKBest(k="all")` keeping every column) has
+the same fingerprint as the raw row, so it is not linked by value, which would make the raw data
+look transformed. It is remembered for that output object only, and counts when that object, or
+data made from it by further instrumented steps, is evaluated. `fit_resample` records which rows it
+copied, which it created (synthetic), and which input rows belong to the classes it grew.
 
 **The check.** scikit-learn's evaluation functions look up `check_cv` in
 `sklearn.model_selection._validation` and `_search` at call time; foldleak replaces it there with a
@@ -165,10 +171,14 @@ with repeated rows produces no finding, and with a leak each test row is counted
 other than its constructor parameters and `n_features_in_`, `feature_names_in_`,
 `n_samples_seen_` (estimators held in parameters, such as the steps of a `Pipeline`, are looked
 into). SNV and `FunctionTransformer` pass this rule and are never reported. For every other
-candidate, foldleak re-fits two copies, one on all rows the original saw and one on the training
-rows of the most affected split, and compares what they learned (the fitted attributes). Equal
-means the fit does not depend on the rows (`PolynomialFeatures`, a random projection with a fixed
-`random_state`) and nothing is reported. If `y` was passed, a third copy fitted with `y` shuffled
+candidate, foldleak re-fits one copy on all rows the original saw and then, split by split
+(every split whose test rows the fit saw), one copy on that split's training rows only, and
+compares what they learned (the fitted attributes); it stops at the first split that differs.
+Range-based steps such as `MinMaxScaler`, `MaxAbsScaler` or a uniform `KBinsDiscretizer` change
+only in the splits whose test rows hold a column's minimum or maximum, which is why every split is
+tried. Equal in every split means the fit does not depend on the test rows (`PolynomialFeatures`,
+a random projection with a fixed `random_state`, a `CountVectorizer` whose vocabulary every
+training part already contains) and nothing is reported. If `y` was passed, a third copy fitted with `y` shuffled
 decides whether the leak is supervised. `enable(verify=False)` skips the re-fits and reports every
 stateful fit that saw test rows.
 
@@ -178,8 +188,11 @@ checked against that split's test rows. A `Pipeline` fitted on the training rows
 estimator whose `fit` secretly fits a scaler on a global `X` is reported as
 `fitted-during-evaluation`.
 
-**Resampling.** Oversampling before cross-validation is reported when the training part of a split
-contains synthetic rows made from rows that are now test rows, or copies of test rows.
+**Resampling.** Oversampling before cross-validation is reported when, in a split, test rows have
+copies among the training rows (`RandomOverSampler`), or synthetic rows sit on one side and rows
+of the oversampled classes on the other (SMOTE and similar). foldleak does not know which input
+rows each synthetic row was interpolated from, so for SMOTE it counts the test rows that *could*
+have been used: rows of the classes the resampler grew, never rows of the other classes.
 
 ## Limitations
 
@@ -199,13 +212,23 @@ contains synthetic rows made from rows that are now test rows, or copies of test
 - Transformers with randomness and no fixed `random_state` cannot be confirmed stateless by
   re-fitting and are reported if they saw test rows. When a copy cannot be re-fitted, the fit is
   reported.
+- Only scikit-learn's own evaluation functions and searches are checked. A hand-written loop
+  (`for train, test in KFold(5).split(X): ...`) and a `train_test_split` hold-out are not.
+- Rows that a transformer passed through unchanged are tied to its output object. If that output
+  is copied or modified outside an instrumented step (`Xi.copy()`, `Xi[mask]`) before it is
+  evaluated, only the rows the transformer changed are counted.
 - Fits inside folds are only checked when the folds run in the same process (`n_jobs=None` or a
   threading backend). The main check before the folds always runs.
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
-  entry per transformed row; `foldleak.clear()` releases them. Fingerprinting costs a pass over
-  each array. In a benchmark of a grid search over a three-step pipeline (20 candidates, 5 folds)
-  plus one leaky `cross_val_score`, on 500 x 50, 5,000 x 200 and 50,000 x 100 arrays, the
-  instrumented runs took 0.9 to 1.0 times as long as the plain runs, within measurement noise.
+  entry per transformed row; `foldleak.clear()` releases them.
+- Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20
+  candidates, 5 folds) plus one leaky `cross_val_score`, each run in a fresh process, median of 5.
+  On an Apple M1 (8 GB) with Python 3.13.5, scikit-learn 1.10.0 and NumPy 2.5.5, two runs gave
+  instrumented/plain time ratios of 1.05 to 1.12 for 500 x 50, 1.05 to 1.14 for 5,000 x 200, and
+  1.08 to 1.11 for 50,000 x 100 arrays. Leave-one-out and other many-split evaluations of leaky
+  data cost more, because every split is analysed.
+- When an internal step fails (for example an input type it cannot fingerprint), foldleak skips
+  that step and emits one `RuntimeWarning` per kind of failure instead of failing silently.
 - Warnings that scikit-learn raises inside an instrumented method may point at foldleak's wrapper
   instead of your line.
 - The hooks use private scikit-learn functions (`check_cv`, `_fit_and_score`, `_fit_and_predict`
