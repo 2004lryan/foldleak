@@ -127,8 +127,15 @@ def dispatch(name, est, bound, args, kwargs):
 def _dispatch(name, est, bound, args, kwargs):
     if LOCAL.folds:
         if name in FIT_METHODS:
-            return _fit_in_fold(name, est, bound, args, kwargs)
-        return _call_nested(bound, args, kwargs)
+            out = _fit_in_fold(name, est, bound, args, kwargs)
+        else:
+            out = _call_nested(bound, args, kwargs)
+        if name != "fit":
+            try:
+                _note_made_rows(LOCAL.folds[-1], name, _arg(args, kwargs, 0, "X"), out)
+            except Exception as exc:
+                internal_error("recording the rows made inside a fold", exc)
+        return out
     if LOCAL.depth > 0:
         return _call_nested(bound, args, kwargs)
     try:
@@ -278,6 +285,12 @@ def _record_fit(name, est, X, y, in_fps, out, site):
 _SAMPLE = 32
 
 
+def _evaluated(ctx, fps) -> np.ndarray:
+    """Which fingerprints are rows of the evaluated data (``ctx.uniq`` is sorted)."""
+    where = np.minimum(np.searchsorted(ctx.uniq, fps), len(ctx.uniq) - 1)
+    return ctx.uniq[where] == fps
+
+
 def _needs_full_check(ctx, X) -> bool:
     """Cheap screening by a sample of rows before hashing every row of a fit inside a fold.
 
@@ -298,8 +311,7 @@ def _needs_full_check(ctx, X) -> bool:
         return True
     if n == len(ctx.train_fps) and np.array_equal(sample, ctx.train_fps[pos]):
         return False
-    where = np.minimum(np.searchsorted(ctx.uniq, sample), len(ctx.uniq) - 1)
-    return bool(np.all(ctx.uniq[where] == sample))
+    return bool(np.all(_evaluated(ctx, sample)))
 
 
 def _fit_in_fold(name, est, bound, args, kwargs):
@@ -325,6 +337,45 @@ def _fit_in_fold(name, est, bound, args, kwargs):
         except Exception as exc:
             internal_error("checking a fit inside a fold", exc)
     return out
+
+
+_MADE_SAMPLE = 256
+
+
+def _note_made_rows(ctx, name, X, out) -> None:
+    """Remember rows a step made inside a fold: an imputed row or an extra copy of a row.
+
+    Such a row can equal a test row by coincidence, so a later fit on it is no
+    evidence that the fit saw the test row. Every row is hashed only when some
+    of a sample of the output rows are rows of the evaluated data.
+    """
+    if name == "fit_resample":
+        out = out[0]
+    ncols = fp.n_columns(out)
+    if out is X or (ctx.n_features is not None and ncols is not None and ncols != ctx.n_features):
+        return
+    n = fp.n_rows(out)
+    if not n:
+        return
+    pos = np.unique(np.linspace(0, n - 1, min(_MADE_SAMPLE, n)).astype(np.intp))
+    sample = fp.fingerprints(fp.take_rows(out, pos), use_cache=False)
+    if sample is None or not _evaluated(ctx, sample).any():
+        return
+    in_fps = fp.fingerprints(X)
+    out_fps = fp.fingerprints(out, use_cache=False)
+    if in_fps is None or out_fps is None:
+        return
+    if name == "fit_resample":
+        values, counts = np.unique(out_fps, return_counts=True)
+        before = Counter(in_fps.tolist())
+        grown = [before.get(v, 0) < c for v, c in zip(values.tolist(), counts.tolist())]
+        made = values[np.array(grown, dtype=bool)]
+    elif len(out_fps) == len(in_fps):
+        made = np.unique(out_fps[out_fps != in_fps])
+    else:
+        return
+    if len(made):
+        ctx.made.append(made)
 
 
 # --------------------------------------------------------------------------- patching

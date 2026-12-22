@@ -573,6 +573,7 @@ def fold_context(X, train, test) -> FoldContext | None:
         uniq=ev.uniq,
         train_counts=np.bincount(ev.inverse[train], minlength=m),
         test_counts=np.bincount(ev.inverse[test], minlength=m),
+        all_counts=np.bincount(ev.inverse, minlength=m),
         train_fps=ev.fps[train],
         n_features=fp.n_columns(X),
         fold=fold,
@@ -585,6 +586,24 @@ def fold_context(X, train, test) -> FoldContext | None:
     return ctx
 
 
+def _test_rows_seen(ctx: FoldContext, values, counts, pos) -> int:
+    """How many test rows a fit inside a fold must have seen.
+
+    More copies of a value than the training rows hold prove nothing by
+    themselves: a bootstrap or an oversampler repeats training rows, and an
+    imputer can turn a training row into the value of a test row. What counts
+    is a test value that no training row has and no step of this split made,
+    or a fit on exactly the evaluated data, copy for copy.
+    """
+    test, train = ctx.test_counts[pos], ctx.train_counts[pos]
+    if not np.any((test > 0) & (counts > train)):
+        return 0
+    made = np.isin(values, np.concatenate(ctx.made)) if ctx.made else np.zeros(len(values), dtype=bool)
+    if not made.any() and np.array_equal(values, ctx.uniq) and np.array_equal(counts, ctx.all_counts):
+        return int(ctx.test_counts.sum())
+    return int(np.minimum(test, counts)[(train == 0) & ~made].sum())
+
+
 def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallSite) -> None:
     if len(in_fps) == 0:
         return
@@ -592,14 +611,12 @@ def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallS
     pos = np.searchsorted(ctx.uniq, values)
     if np.any(pos >= len(ctx.uniq)) or np.any(ctx.uniq[np.minimum(pos, len(ctx.uniq) - 1)] != values):
         return  # not rows of the evaluated data (e.g. the input of a later pipeline step)
-    extra = counts - ctx.train_counts[pos]
-    seen = int(np.minimum(ctx.test_counts[pos], np.maximum(extra, 0)).sum())
+    seen = _test_rows_seen(ctx, values, counts, pos)
     if seen <= 0:
         return
     if name != "fit_resample" and is_stateless(est):
         return
     n_test = int(ctx.test_counts.sum())
-    seen = min(seen, n_test)
     supervised = y_passed or name == "fit_resample"
     tag = "supervised: the fit used y" if supervised else "unsupervised"
     fold_text = f"fold {ctx.fold}" if ctx.fold is not None else "a fold"

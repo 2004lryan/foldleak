@@ -19,6 +19,7 @@ where they simply call scikit-learn's original.
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 
 import numpy as np
 
@@ -122,7 +123,7 @@ def _run_in_fold(name, args, kwargs):
         ctx = None
     if ctx is None:
         return orig(*args, **kwargs)
-    LOCAL.folds.append(ctx)
+    LOCAL.folds.append(replace(ctx, made=[]))  # ctx is shared by every candidate of a search
     try:
         return orig(*args, **kwargs)
     finally:

@@ -190,7 +190,11 @@ stateful fit that saw test rows.
 split is being trained in this process, any fit (at any depth) on rows of the evaluated data is
 checked against that split's test rows. A `Pipeline` fitted on the training rows is fine; an
 estimator whose `fit` secretly fits a scaler on a global `X` is reported as
-`fitted-during-evaluation`.
+`fitted-during-evaluation`. Such a fit is reported when it got a test row whose values no training
+row has, or exactly the evaluated data, copy for copy. Extra copies of training rows (the
+bootstrap of `BaggingRegressor`, `RandomOverSampler` in a pipeline) and training rows that a step
+of the pipeline turned into the values of a test row (an imputer on integer-coded data) are not
+evidence of a leak and are not reported.
 
 **Resampling.** Oversampling before cross-validation is reported when, in a split, test rows have
 copies among the training rows (`RandomOverSampler`), or synthetic rows sit on one side and rows
@@ -231,6 +235,9 @@ have been used: rows of the classes the resampler grew, never rows of the other 
   evaluated, only the rows the transformer changed are counted.
 - Fits inside folds are only checked when the folds run in the same process (`n_jobs=None` or a
   threading backend). The main check before the folds always runs.
+- A fit inside a fold on only some of the test rows is missed when each of those rows has an exact
+  copy among the training rows. After a step of the same pipeline has imputed or resampled rows,
+  this also holds for a fit on the whole evaluated data.
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
   entry per transformed row; `foldleak.clear()` releases them.
 - Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20

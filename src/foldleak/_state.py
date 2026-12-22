@@ -56,12 +56,15 @@ class FoldContext:
     uniq: np.ndarray  # sorted distinct fingerprints of the evaluated rows
     train_counts: np.ndarray  # copies of each distinct value among the training rows
     test_counts: np.ndarray
+    all_counts: np.ndarray  # copies among all evaluated rows, in the split or not
     train_fps: np.ndarray  # fingerprints of the training rows, in split order
     n_features: int | None
     fold: int | None
     n_folds: int
     evaluation: str
     evaluated_at: CallSite
+    # Fingerprints of rows that transformers and resamplers made while this split was trained.
+    made: list = field(default_factory=list)
 
 
 @dataclass

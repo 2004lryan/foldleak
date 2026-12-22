@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import PCA
+from sklearn.ensemble import BaggingRegressor
 from sklearn.feature_selection import SelectKBest, f_classif, f_regression
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.model_selection import (
     GridSearchCV,
@@ -19,6 +21,7 @@ from sklearn.model_selection import (
     learning_curve,
     validation_curve,
 )
+from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, PolynomialFeatures, StandardScaler
 
@@ -256,6 +259,75 @@ def test_duplicate_rows_are_counted_once_each(leak, regression):
     cross_val_score(Ridge(), Xs, yd, cv=cv)
     (f,) = leak.report()
     assert [o.rows_seen for o in f.folds] == [o.test_rows for o in f.folds] == [16] * 5
+
+
+def low_cardinality(n_columns, seed=0):
+    """300 rows of a few 3-level features, so most rows have exact copies elsewhere."""
+    rng = np.random.default_rng(seed)
+    X = rng.integers(0, 3, size=(300, n_columns)).astype(float)
+    return rng, X, rng.normal(size=300)
+
+
+def peeking_ridge(X_all):
+    """A model whose fit secretly fits a scaler on ``X_all`` instead of its training rows."""
+
+    class PeekingRidge(BaseEstimator):
+        def fit(self, X_train, y_train):
+            self.scaler_ = StandardScaler().fit(X_all)
+            self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
+            return self
+
+        def predict(self, X_new):
+            return self.model_.predict(self.scaler_.transform(X_new))
+
+    return PeekingRidge()
+
+
+@pytest.mark.parametrize("strategy", ["median", "most_frequent"])
+@pytest.mark.parametrize("n_columns", [3, 4])
+def test_imputed_rows_that_equal_test_rows_are_clean(leak, strategy, n_columns):
+    # With 4 columns some imputed training rows equal a test row that has no raw training copy.
+    for seed in range(5):
+        rng, X, y = low_cardinality(n_columns, seed)
+        X[rng.random(X.shape) < 0.08] = np.nan
+        cross_val_score(make_pipeline(SimpleImputer(strategy=strategy), Ridge()), X, y, cv=KF)
+        assert leak.report() == []
+
+
+def test_bootstrap_copies_of_training_rows_are_clean(leak):
+    _, X, y = low_cardinality(3)
+    cross_val_score(BaggingRegressor(KNeighborsRegressor(), n_estimators=3, random_state=0), X, y, cv=KF)
+    assert leak.report() == []
+
+
+def test_oversampled_copies_of_training_rows_are_clean(leak):
+    pytest.importorskip("imblearn")
+    from imblearn.over_sampling import RandomOverSampler
+    from imblearn.pipeline import make_pipeline as make_imb_pipeline
+
+    rng, X, _ = low_cardinality(3)
+    y = (rng.random(300) < 0.25).astype(int)
+    pipe = make_imb_pipeline(RandomOverSampler(random_state=0), LogisticRegression())
+    cross_val_score(pipe, X, y, cv=StratifiedKFold(5))
+    assert leak.report() == []
+
+
+def test_fit_during_fold_on_all_rows_is_reported_despite_duplicates(leak):
+    _, X, y = low_cardinality(3)  # every test row also has copies among the training rows
+
+    cross_val_score(peeking_ridge(X), X, y, cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert f.estimator == "StandardScaler"
+    assert [o.rows_seen for o in f.folds] == [60] * 5
+
+
+def test_fit_during_fold_on_test_rows_is_reported_after_an_imputer(leak):
+    rng, X, y = low_cardinality(6)
+    X[rng.random(X.shape) < 0.08] = np.nan
+
+    cross_val_score(make_pipeline(SimpleImputer(), peeking_ridge(X)), X, y, cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert f.estimator == "StandardScaler" and len(f.folds) == 5
 
 
 # --------------------------------------------------------------------------- user-defined
@@ -628,7 +700,6 @@ def _with_missing(regression):
 
 def test_exploratory_copies_do_not_taint_raw_data(regression):
     from sklearn.feature_selection import VarianceThreshold
-    from sklearn.impute import SimpleImputer
 
     X, y = _with_missing(regression)
     Xr, yr = regression
@@ -645,8 +716,6 @@ def test_exploratory_copies_do_not_taint_raw_data(regression):
 
 
 def test_imputer_before_cv_counts_unchanged_rows_too(leak, regression):
-    from sklearn.impute import SimpleImputer
-
     X, y = _with_missing(regression)
     Xi = SimpleImputer().fit_transform(X)
     cross_val_score(Ridge(), Xi, y, cv=KF)
@@ -656,8 +725,6 @@ def test_imputer_before_cv_counts_unchanged_rows_too(leak, regression):
 
 
 def test_chain_through_unchanged_rows(leak, regression):
-    from sklearn.impute import SimpleImputer
-
     X, y = _with_missing(regression)
     Xs = StandardScaler().fit_transform(SimpleImputer().fit_transform(X))
     cross_val_score(Ridge(), Xs, y, cv=KF)
