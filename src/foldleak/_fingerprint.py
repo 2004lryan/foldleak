@@ -82,13 +82,29 @@ def _multipliers(width: int) -> np.ndarray:
     return _MULTIPLIERS[:width]
 
 
+def _spread(bits: np.ndarray) -> np.ndarray:
+    """Mix each value's bits; a one-to-one map that keeps 0 at 0.
+
+    Small integers differ only in the top bits of their float64 patterns, and a
+    product modulo 2**64 never carries high bits downwards, so without this step
+    rows of integers would share a few thousand sums.
+    """
+    with np.errstate(over="ignore"):
+        out = bits >> np.uint64(32)
+        out ^= bits
+        out *= _MIX1
+        out ^= out >> np.uint64(29)
+    return out
+
+
 def _hash_rows(arr: np.ndarray) -> np.ndarray:
     """Vectorised 64-bit hash of each row's float64 bit patterns.
 
-    Each column's bits are multiplied by its own random odd constant and the
-    products summed modulo 2**64, then mixed. Two rows that differ in any
-    column get different sums unless the differences cancel out, which for
-    real data happens with probability about 2**-64.
+    Each value's bits are spread over the whole word, multiplied by the
+    column's own random odd constant and the products summed modulo 2**64, then
+    mixed. Two rows that differ in any column get different sums unless the
+    differences cancel out, which for real data happens with probability about
+    2**-64.
     """
     n = arr.shape[0]
     if n == 0:
@@ -100,8 +116,9 @@ def _hash_rows(arr: np.ndarray) -> np.ndarray:
     step = max(1, 4_000_000 // max(width, 1))
     with np.errstate(over="ignore"):
         for lo in range(0, n, step):
-            block = bits[lo : lo + step]
-            out[lo : lo + step] += (block * mult).sum(axis=1, dtype=np.uint64)
+            block = _spread(bits[lo : lo + step])
+            block *= mult
+            out[lo : lo + step] += block.sum(axis=1, dtype=np.uint64)
     return _mix(out)
 
 
@@ -118,13 +135,13 @@ def _mix(out: np.ndarray) -> np.ndarray:
 def _hash_sparse(X) -> np.ndarray:
     """Same hash as ``_hash_rows`` on the dense rows, computed from the non-zero entries only.
 
-    Zeros contribute nothing to the multiply-and-sum, so summing over the
-    stored entries gives exactly the dense row's sum.
+    Zeros stay 0 when spread and contribute nothing to the sum, so summing over
+    the stored entries gives exactly the dense row's sum.
     """
     csr = X.tocsr(copy=True)
     csr.sum_duplicates()
     n, width = csr.shape
-    data = _numeric(np.asarray(csr.data)).view(np.uint64)
+    data = _spread(_numeric(np.asarray(csr.data)).view(np.uint64))
     mult = _multipliers(max(width, 1))
     indptr = np.asarray(csr.indptr, dtype=np.intp)
     with np.errstate(over="ignore"):

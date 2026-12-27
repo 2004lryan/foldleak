@@ -605,6 +605,43 @@ def test_sparse_rows_fingerprint_like_dense():
     assert fingerprints(sp.csr_array(D), use_cache=False).tolist() == dense
 
 
+def _small_integer_rows(kind):
+    rng = np.random.default_rng(0)
+    if kind == "digits":
+        from sklearn.datasets import load_digits
+
+        return load_digits().data
+    if kind == "binary":
+        return rng.integers(0, 2, size=(5000, 40)).astype(float)
+    if kind == "ratings":
+        return rng.integers(0, 5, size=(5000, 10)).astype(float)
+    # three one-hot encoded categories with 30 levels each
+    codes = rng.integers(0, 30, size=(5000, 3))
+    return np.concatenate([np.eye(30)[codes[:, j]] for j in range(3)], axis=1)
+
+
+@pytest.mark.parametrize("kind", ["digits", "binary", "ratings", "one-hot"])
+def test_different_rows_of_small_integers_get_different_fingerprints(kind):
+    import scipy.sparse as sp
+
+    from foldleak._fingerprint import fingerprints
+
+    X = _small_integer_rows(kind)
+    dense = fingerprints(X, use_cache=False)
+    assert len(np.unique(dense)) == len(np.unique(X, axis=0))
+    assert fingerprints(sp.csr_matrix(X), use_cache=False).tolist() == dense.tolist()
+
+
+def test_scaler_fitted_on_other_integer_rows_is_clean(leak):
+    from sklearn.datasets import load_digits
+
+    X, y = load_digits(return_X_y=True)
+    half = len(X) // 2
+    scaler = StandardScaler().fit(X[:half])
+    cross_val_score(KNeighborsRegressor(), scaler.transform(X[half:]), y[half:], cv=KF)
+    assert leak.report() == []
+
+
 def test_sparse_selectkbest_before_cv(leak):
     import scipy.sparse as sp
     from sklearn.feature_selection import chi2

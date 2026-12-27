@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix false `fitted-during-evaluation` findings for correct pipelines on data with repeated rows (survey answers, counts, category codes). Bootstrap copies, oversampled copies and imputed training rows that happen to equal a test row no longer count as test rows seen by the fit.
+- Fix false findings and wrong row counts on integer, 0/1 and one-hot features. Many different rows of small integers shared a fingerprint (5,000 different rows of 40 binary features had 2,877), so rows a transformer was never fitted on could be reported as seen.
 
 ## 0.1.0 (2026-12-18)
 
