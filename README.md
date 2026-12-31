@@ -63,7 +63,9 @@ foldleak.clear()                   # forget recorded fits and findings
 Each `Finding` has `estimator`, `fitted_at` (`file.py:line`), `fit_method`, `kind`
 (`fitted-before-evaluation`, `resampled-before-evaluation`, `fitted-during-evaluation`),
 `evaluation`, `evaluated_at`, `supervised`, `severity` (`high` when the fit used `y`, `medium`
-otherwise), `folds` (fold number, test rows seen, test rows), `n_folds`, `message` and `fix`.
+otherwise), `folds` (fold number, test rows seen, test rows), `n_folds`, `message` and `fix`. On
+data with repeated rows the number of test rows seen can be a lower bound; the message then says
+"at least".
 
 ## Example
 
@@ -169,7 +171,9 @@ nothing and is not reported.
 **Duplicate rows.** Identical rows can sit in both the training and test part of a split without
 any leak. Counts are kept per value, and a fit is credited with seeing a test row only for the
 copies of that value that the training rows do not account for. So a pipeline evaluated on data
-with repeated rows produces no finding, and with a leak each test row is counted once.
+with repeated rows produces no finding, and with a leak each test row is counted once. When the
+fit may have seen more test rows than the counts prove, the message says so: `saw at least 59 of
+the 60 rows`.
 
 **Is the fit stateful?** A fit counts as learning nothing when it leaves no instance attribute
 other than its constructor parameters and `n_features_in_`, `feature_names_in_`,
@@ -190,11 +194,15 @@ stateful fit that saw test rows.
 split is being trained in this process, any fit (at any depth) on rows of the evaluated data is
 checked against that split's test rows. A `Pipeline` fitted on the training rows is fine; an
 estimator whose `fit` secretly fits a scaler on a global `X` is reported as
-`fitted-during-evaluation`. Such a fit is reported when it got a test row whose values no training
-row has, or exactly the evaluated data, copy for copy. Extra copies of training rows (the
-bootstrap of `BaggingRegressor`, `RandomOverSampler` in a pipeline) and training rows that a step
-of the pipeline turned into the values of a test row (an imputer on integer-coded data) are not
-evidence of a leak and are not reported.
+`fitted-during-evaluation`. Such a fit is reported in three cases: it got a test row whose values
+no training row has; it got exactly the evaluated data, copy for copy; or it got more rows than the
+training part has, and repeated training rows cannot explain them. In the last case every value
+occurs at most as often as in the training rows (or a whole number of copies of them) plus the rows
+outside the training part, and randomly repeated training rows would stay within those limits with
+a probability below 0.001, whatever the chance of each value to be repeated. Extra copies of
+training rows (the bootstrap of `BaggingRegressor`, `RandomOverSampler` in a pipeline) and training
+rows that a step of the pipeline turned into the values of a test row (an imputer on integer-coded
+data) are not evidence of a leak and are not reported.
 
 **Resampling.** Oversampling before cross-validation is reported when, in a split, test rows have
 copies among the training rows (`RandomOverSampler`), or synthetic rows sit on one side and rows
@@ -235,9 +243,21 @@ have been used: rows of the classes the resampler grew, never rows of the other 
   evaluated, only the rows the transformer changed are counted.
 - Fits inside folds are only checked when the folds run in the same process (`n_jobs=None` or a
   threading backend). The main check before the folds always runs.
-- A fit inside a fold on only some of the test rows is missed when each of those rows has an exact
-  copy among the training rows. After a step of the same pipeline has imputed or resampled rows,
-  this also holds for a fit on the whole evaluated data.
+- A fit inside a fold can be missed when every test row it saw has an exact copy among the training
+  rows, because the training rows, repeated, could give the same values. It is still reported when
+  the row counts rule that out (see "Fits during a fold"). That takes nearly all rows outside the
+  training part and enough different rows. With 300 rows of 3-level features and 5 folds, a scaler
+  fitted on all rows but the first 10 is reported with 3 or more features and missed with 1 or 2;
+  on all but one row it is missed only with 1 feature. Always missed on such data: a fit on no more
+  rows than the training part has, on a bootstrap of the whole data, or on two copies of it, and,
+  after a step of the same pipeline has imputed or resampled rows, a fit on the whole evaluated
+  data. If only some of the test rows have copies, the others still give a finding.
+- Training rows repeated in a fixed pattern instead of at random can reach the row counts of the
+  whole data when the data is balanced (a factorial design with replicates); a fit inside a fold on
+  them is then reported although it saw no test row. Random repeats can do the same by chance when
+  they bring the training part to exactly the size of the whole data and the rows take only a few
+  different values (3 of 20 simulated data sets with a single 3-level feature, none with two or more
+  features).
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
   entry per transformed row; `foldleak.clear()` releases them.
 - Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20

@@ -128,21 +128,21 @@ def _per_fold_counts(row_anc, idx, rec_ids):
     return counts
 
 
-def _leaked(F: Counter, a_test: Counter, a_train: Counter) -> int:
-    """Test rows the fit saw, counting multiplicity.
+def _leaked(F: Counter, a_test: Counter, a_train: Counter) -> tuple[int, int]:
+    """The fewest and the most test rows the fit can have seen, counting multiplicity.
 
     A value that occurs in the fit k times can only be credited to test rows
     once the training rows' copies of the same value are used up; so identical
     rows that sit legitimately in both training and test do not count.
     """
-    total = 0
+    fewest = most = 0
     for f, n_test in a_test.items():
         if f is SYNTHETIC:
             continue
-        extra = F.get(f, 0) - a_train.get(f, 0)
-        if extra > 0:
-            total += min(n_test, extra)
-    return total
+        n_fit = F.get(f, 0)
+        fewest += min(n_test, max(0, n_fit - a_train.get(f, 0)))
+        most += min(n_test, n_fit)
+    return fewest, most
 
 
 def _resample_overlap(rec, a_test: Counter, a_train: Counter) -> tuple[int, int, int]:
@@ -448,8 +448,8 @@ def analyze_evaluation(X, splits) -> None:
                 seen = copies + possible + synth_test
                 detail = (copies, possible, synth_test, a_train[rec.id].get(SYNTHETIC, 0))
             else:
-                seen = _leaked(rec.counter, a_test[rec.id], a_train[rec.id])
-                detail = None
+                seen, most = _leaked(rec.counter, a_test[rec.id], a_train[rec.id])
+                detail = most
             seen = min(seen, len(test))
             if seen > 0:
                 per_rec[rec.id].append(FoldOverlap(k, seen, len(test)))
@@ -499,7 +499,8 @@ def analyze_evaluation(X, splits) -> None:
         else:
             tag = "supervised: the fit used y" if supervised else "unsupervised"
             what = (
-                f"{rec.cls_name} fitted at {rec.site.short} saw {first.rows_seen} of the "
+                f"{rec.cls_name} fitted at {rec.site.short} saw "
+                f"{_rows_text(first.rows_seen, min(details[rec.id], first.test_rows))} of the "
                 f"{first.test_rows} rows in test fold {first.fold} ({tag})"
             )
             kind = "fitted-before-evaluation"
@@ -586,22 +587,82 @@ def fold_context(X, train, test) -> FoldContext | None:
     return ctx
 
 
-def _test_rows_seen(ctx: FoldContext, values, counts, pos) -> int:
-    """How many test rows a fit inside a fold must have seen.
+_REPEATS_RULED_OUT = 1e-3
+
+
+def _chance_of_repeats(room, n_draws: int) -> float:
+    """Upper bound on the chance that ``n_draws`` random rows stay within ``room``.
+
+    ``room`` holds the most copies allowed of each value. The bound holds for
+    rows drawn independently with any probabilities per value, also the ones
+    that fit ``room`` best. With S_t(x) = sum of x**j / j! for j <= t and
+    expected counts x_v summing to s, the chance is at most
+    n! * prod_v S_t(x_v) / s**n for every s (Chernoff bound of the multinomial).
+    Taking s = n / mu and the largest S_t(x) * exp(-mu * x) for each value
+    removes the unknown probabilities; the best mu on a grid is used.
+    """
+    from scipy.special import gammaln, pdtr  # S_t(x) = exp(x) * pdtr(t, x)
+
+    t, cells = np.unique(room[room > 0], return_counts=True)
+    mu = np.linspace(0.02, 0.98, 49)[:, None]
+    mu = mu[pdtr(t, t / mu).min(axis=1) > 0]  # the rest would underflow
+    if len(mu) == 0:
+        return 1.0
+    low, high = np.zeros((len(mu), len(t))), t / mu
+    for _ in range(40):  # S_t(x) * exp(-mu * x) peaks where S_(t-1)(x) / S_t(x) = mu
+        x = (low + high) / 2
+        before_peak = pdtr(t - 1, x) > mu * pdtr(t, x)
+        low, high = np.where(before_peak, x, low), np.where(before_peak, high, x)
+    peaks = ((1 - mu) * x + np.log(pdtr(t, x))) @ cells
+    log_bounds = gammaln(n_draws + 1) + peaks + n_draws - n_draws * np.log(n_draws / mu[:, 0])
+    return float(np.exp(min(0.0, log_bounds.min())))
+
+
+def _training_copies(ctx: FoldContext, counts, pos) -> int | None:
+    """How often a fit can have held each training row, if it must also have held other rows.
+
+    A fit on n rows that holds k copies of the training rows has n - k * n_train
+    rows left. If these are rows from outside the training part, no value occurs
+    more often than its k * train + outside copies. Repeated training rows
+    could stay within the same limits, but only by chance; None when that
+    chance is not negligible.
+    """
+    outside = np.maximum(ctx.all_counts - ctx.train_counts, 0)
+    n, n_train = int(counts.sum()), len(ctx.train_fps)
+    k = max(1, -((int(outside.sum()) - n) // n_train))
+    left = n - k * n_train
+    if left <= 0 or np.any(counts > k * ctx.train_counts[pos] + outside[pos]):
+        return None
+    return k if _chance_of_repeats(outside, left) < _REPEATS_RULED_OUT else None
+
+
+def _test_rows_seen(ctx: FoldContext, values, counts, pos) -> tuple[int, int]:
+    """The fewest and the most test rows a fit inside a fold can have seen.
 
     More copies of a value than the training rows hold prove nothing by
     themselves: a bootstrap or an oversampler repeats training rows, and an
     imputer can turn a training row into the value of a test row. What counts
     is a test value that no training row has and no step of this split made,
-    or a fit on exactly the evaluated data, copy for copy.
+    a fit on exactly the evaluated data, copy for copy, or counts that repeats
+    of training rows cannot explain (``_training_copies``).
     """
     test, train = ctx.test_counts[pos], ctx.train_counts[pos]
     if not np.any((test > 0) & (counts > train)):
-        return 0
+        return 0, 0
+    most = np.minimum(test, counts)
     made = np.isin(values, np.concatenate(ctx.made)) if ctx.made else np.zeros(len(values), dtype=bool)
-    if not made.any() and np.array_equal(values, ctx.uniq) and np.array_equal(counts, ctx.all_counts):
-        return int(ctx.test_counts.sum())
-    return int(np.minimum(test, counts)[(train == 0) & ~made].sum())
+    if not made.any():
+        if np.array_equal(values, ctx.uniq) and np.array_equal(counts, ctx.all_counts):
+            return int(most.sum()), int(most.sum())
+        k = _training_copies(ctx, counts, pos)
+        if k is not None:
+            return int(np.clip(counts - k * train, 0, test).sum()), int(most.sum())
+    return int(most[(train == 0) & ~made].sum()), int(most.sum())
+
+
+def _rows_text(seen: int, most: int) -> str:
+    """The number of test rows seen, marked when copies among the training rows hide more."""
+    return f"at least {seen}" if seen < most else str(seen)
 
 
 def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallSite) -> None:
@@ -611,7 +672,7 @@ def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallS
     pos = np.searchsorted(ctx.uniq, values)
     if np.any(pos >= len(ctx.uniq)) or np.any(ctx.uniq[np.minimum(pos, len(ctx.uniq) - 1)] != values):
         return  # not rows of the evaluated data (e.g. the input of a later pipeline step)
-    seen = _test_rows_seen(ctx, values, counts, pos)
+    seen, most = _test_rows_seen(ctx, values, counts, pos)
     if seen <= 0:
         return
     if name != "fit_resample" and is_stateless(est):
@@ -622,7 +683,7 @@ def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallS
     fold_text = f"fold {ctx.fold}" if ctx.fold is not None else "a fold"
     message = (
         f"{type(est).__name__} fitted at {site.short} during {fold_text} of {ctx.evaluation} "
-        f"saw {seen} of the {n_test} rows in that test fold ({tag}). "
+        f"saw {_rows_text(seen, most)} of the {n_test} rows in that test fold ({tag}). "
         f"Evaluated by {ctx.evaluation} at {ctx.evaluated_at.short}."
     )
     fix = (

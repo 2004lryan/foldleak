@@ -268,12 +268,13 @@ def low_cardinality(n_columns, seed=0):
     return rng, X, rng.normal(size=300)
 
 
-def peeking_ridge(X_all):
-    """A model whose fit secretly fits a scaler on ``X_all`` instead of its training rows."""
+def peeking_ridge(X_all, and_training_rows=False):
+    """A model whose fit secretly fits a scaler on ``X_all`` instead of (or besides) its rows."""
 
     class PeekingRidge(BaseEstimator):
         def fit(self, X_train, y_train):
-            self.scaler_ = StandardScaler().fit(X_all)
+            peeked = np.r_[X_train, X_all] if and_training_rows else X_all
+            self.scaler_ = StandardScaler().fit(peeked)
             self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
             return self
 
@@ -319,6 +320,77 @@ def test_fit_during_fold_on_all_rows_is_reported_despite_duplicates(leak):
     (f,) = leak.report()
     assert f.estimator == "StandardScaler"
     assert [o.rows_seen for o in f.folds] == [60] * 5
+
+
+@pytest.mark.parametrize(
+    "extra_rows, rows, n_columns, least",
+    [
+        (False, slice(-1), 3, 59),
+        (False, slice(10, None), 3, 45),
+        (False, slice(-1), 6, 59),
+        (True, slice(None), 3, 60),
+        (True, slice(-1), 3, 59),
+    ],
+)
+def test_fit_during_fold_on_most_rows_is_reported_despite_duplicates(
+    leak, extra_rows, rows, n_columns, least
+):
+    # The fit saw nearly all rows, or its training rows plus those: no repeats of training
+    # rows would stay within the copies that the other rows have, value by value.
+    for seed in range(3):
+        _, X, y = low_cardinality(n_columns, seed)
+        leak.clear()
+        cross_val_score(peeking_ridge(X[rows], extra_rows), X, y, cv=KF, scoring="r2")
+        (f,) = leak.report()
+        assert f.estimator == "StandardScaler" and len(f.folds) == 5
+        for (_, test), overlap in zip(KF.split(X), f.folds):
+            truth = np.isin(test, np.arange(300)[rows]).sum()
+            assert least <= overlap.rows_seen <= truth
+
+
+def test_row_count_says_at_least_only_when_it_is_a_lower_bound(leak):
+    _, X, y = low_cardinality(3)
+    cross_val_score(peeking_ridge(X[10:]), X, y, cv=KF, scoring="r2")
+    cross_val_score(peeking_ridge(X), X, y, cv=KF, scoring="r2")
+    few, everything = leak.report()
+    assert f"saw at least {few.folds[0].rows_seen} of the 60 rows" in few.message
+    assert "saw 60 of the 60 rows" in everything.message
+
+    leak.clear()
+    distinct = np.random.default_rng(0).normal(size=(300, 3))
+    cross_val_score(peeking_ridge(distinct[10:]), distinct, y, cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert f"saw {f.folds[0].rows_seen} of the 60 rows" in f.message
+
+
+def test_row_count_before_evaluation_says_at_least_when_it_is_a_lower_bound(leak):
+    _, X, y = low_cardinality(3)
+    scaler = StandardScaler().fit(X[:270])
+    cross_val_score(Ridge(), scaler.transform(X), y, cv=KF)
+    (f,) = leak.report()
+    seen = f.folds[0].rows_seen
+    assert seen <= (next(iter(KF.split(X)))[1] < 270).sum()
+    assert f"saw at least {seen} of the 60 rows" in f.message
+
+
+@pytest.mark.parametrize("n_columns", [1, 2, 3, 4, 6])
+@pytest.mark.parametrize("n_extra", [20, 48, 59, 60, 240, 300])
+def test_training_rows_repeated_by_hand_are_clean(leak, n_columns, n_extra):
+    # The repeats are made without a resampler, so only the row counts can tell them from test rows.
+    class Repeating(BaseEstimator):
+        def fit(self, X_train, y_train):
+            extra = np.random.default_rng(n_extra).integers(0, len(X_train), n_extra)
+            rows = np.r_[np.arange(len(X_train)), extra]
+            self.model_ = make_pipeline(StandardScaler(), Ridge()).fit(X_train[rows], y_train[rows])
+            return self
+
+        def predict(self, X_new):
+            return self.model_.predict(X_new)
+
+    for seed in range(5):
+        _, X, y = low_cardinality(n_columns, seed)
+        cross_val_score(Repeating(), X, y, cv=KF, scoring="r2")
+    assert leak.report() == []
 
 
 def test_fit_during_fold_on_test_rows_is_reported_after_an_imputer(leak):
