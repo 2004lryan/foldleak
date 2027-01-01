@@ -195,22 +195,32 @@ split is being trained in this process, any fit (at any depth) on rows of the ev
 checked against that split's test rows. A `Pipeline` fitted on the training rows is fine; an
 estimator whose `fit` secretly fits a scaler on a global `X` is reported as
 `fitted-during-evaluation`. Equal values alone prove nothing: a bootstrap (`BaggingRegressor`) or
-an oversampler repeats training rows, an imputer can turn a training row into the values of a test
-row, and a separate data set can hold equal rows. A fit is reported when one of these holds:
+an oversampler repeats training rows, filling gaps or clipping can turn a training row into the
+values of a test row, and a separate data set can hold equal rows. A fit is reported when one of
+these holds:
 
-- It got a test row whose values no training row has and no step of the pipeline made.
-- It got data that existed before the fold: the evaluated data, or a larger array the evaluated
-  rows were taken from. foldleak recognises the array itself, a view of it, rows taken from it by
-  `train_test_split`, `shuffle` or `resample` of scikit-learn, and a copy of it or of a stretch of
-  it, also next to the training rows or other data, by its row order. Larger arrays are looked for
-  among the variables of your script and of the functions that are running.
+- It got a test row whose values no training row has, and no step of the pipeline and no change to
+  the training rows inside `fit` (gaps filled, values clipped or rounded) explains them.
+- It got data that existed before the fold: the evaluated data, or a larger array or table the
+  evaluated rows were taken from, also one with more columns, such as the target or an identifier.
+  foldleak recognises the array itself, a view of it, rows that `train_test_split`, `shuffle` or
+  `resample` of scikit-learn took from it, a DataFrame by its index labels, and a copy of it or of
+  a stretch of it by its row order, also with gaps filled or next to the training rows or other
+  data. Larger arrays are looked for among the variables of your script and of the functions that
+  are running, and in the attributes, dicts and short lists these hold.
 - Its row counts fit training rows plus other rows of such data, and randomly repeated training
   rows would fit them with a probability below 0.0001, whatever the chance of each value to be
   repeated.
 
 Agreement by coincidence must be less likely than 0.0001 in the last two cases as well. When one
 fold cannot settle that, the folds are taken together: repeated training rows may look like the
-whole data in one fold, not in all of them.
+whole data in one fold, not in all of them. A variable that holds other data is the same in every
+fold, so its likeness to the evaluated data counts once.
+
+With `action="raise"`, scikit-learn would turn an error inside a fold into a failed fit and a score
+of `nan`. foldleak therefore raises `LeakageError` for such a fit when that fold ends, whatever
+`error_score` is. Each finding raises once: the same evaluation run again returns its scores until
+`foldleak.clear()` is called.
 
 **Resampling.** Oversampling before cross-validation is reported when, in a split, test rows have
 copies among the training rows (`RandomOverSampler`), or synthetic rows sit on one side and rows
@@ -254,29 +264,37 @@ have been used: rows of the classes the resampler grew, never rows of the other 
 - Fits inside folds are only checked when the folds run in the same process (`n_jobs=None` or a
   threading backend). The main check before the folds always runs.
 - A fit inside a fold is missed when every test row it saw has an exact copy among the training
-  rows and neither the origin nor the order nor the number of its rows gives it away. On such data
-  (few different rows: a few yes/no or 3-level features) these are missed:
-  - a fit on a random part or a bootstrap of the data made without scikit-learn's `resample`, such
-    as `X[rng.integers(0, n, n)]`. In simulations it was never reported with 300 rows of up to
-    three 3-level features or 1,000 rows of six yes/no features, and always with 300 rows of three
-    10-level features, where some test rows have no copy.
-  - a fit on a larger array when the evaluated rows were picked from it in random order by your own
-    code and nothing shows that: not the row numbers or mask, not a second array with the remaining
-    rows, not labels that differ from row to row. It takes few different rows, up to about 30 with
-    class labels. `train_test_split`, slices, masks and DataFrames with their index are recognised.
-  - with one yes/no feature, or one 3-level feature and about 60 rows or fewer, some fits on
-    shuffled or incomplete copies of the data, or on a copy next to other data; with any few
-    different rows, a fit on shuffled data after a step of the pipeline imputed or resampled rows.
-  - some copies of data whose rows are sorted or repeat in a fixed order (a factorial design with
-    its replicates in the same order), mostly two copies in a row or a copy next to other data. The
-    array itself and views of it are still recognised.
+  rows and neither the origin nor the order nor the number of its rows gives it away. That takes
+  data with few different rows, such as a few yes/no or 3-level features. The
+  [table below](#data-with-few-different-rows) gives the rates for:
+  - a random part or a bootstrap of the data made without scikit-learn's `resample`, every second
+    row copied, and the rows of one class;
+  - a larger array when your own code picked the evaluated rows from it in random order and nothing
+    shows that: not the row numbers or a mask in a variable, not the remaining rows, not the index
+    of a DataFrame, not a table with an identifier or the target, not labels `y` that differ from
+    row to row;
+  - shuffled or sorted data when the test sets are small or few (a single small test set,
+    leave-one-out, bootstrap splits, little data), and the data twice in random order;
+  - data that is itself sorted or repeats in a fixed order (a factorial design with its replicates
+    in the same order), as a copy, mostly with a single feature or with two copies in a row. The
+    array itself and views of it are recognised;
+  - a shuffled copy whose gaps were filled.
 - A few test rows among other data and training rows are missed: when a fit got rows that are not
   in the evaluated data, test rows without a copy in the training part count only if the fit got
-  all of them and there are at least 10, or if the order of the rows shows where they come from.
-- A coincidence of less than 1 in 10,000 is taken as proof, so a false report is possible but
-  rare. The likeliest case is a model that fills its training rows up with random repeats to
-  exactly the size of the evaluated data, on a single yes/no feature: 1 false report in 15,600
-  simulated evaluations of such models on 20 to 200 rows of one feature with 2 or 3 values.
+  all of them and there are at least 10, if the other rows are an array in a variable, or if the
+  order of the rows shows where they come from. After a step of the pipeline that imputed rows with
+  gaps, or in a fold where `fit` changed its training rows, a value that such a row can have
+  turned into counts for nothing.
+- False reports are possible on data with few different rows. A coincidence of less than 1 in
+  10,000 is taken as proof, and some correct code comes closer to the evaluated data than chance
+  would (rates in the second table below):
+  - a `fit` that uses the same other data in every fold without a variable holding it, such as data
+    loaded or generated inside `fit`, in up to 13 of 20 simulated data sets. Loading it once, before
+    the evaluation, avoids this;
+  - a `fit` that rearranges each column of the training rows by itself, in up to 13 of 20;
+  - a `fit` that clips or rounds its training rows and then shuffles them, on about 60 rows;
+  - other data that repeats the rows of the evaluated data in the same order, such as a second run
+    of the same factorial design. The two cannot be told apart.
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
   entry per transformed row; `foldleak.clear()` releases them.
 - Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20
@@ -285,14 +303,72 @@ have been used: rows of the classes the resampler grew, never rows of the other 
   NumPy 2.5.5 gave these instrumented/plain time ratios: 1.03 to 1.45 for 500 x 50, 0.97 to 1.20
   for 5,000 x 200, and 1.08 to 1.28 for 50,000 x 100 arrays. Other jobs were running (load
   average 4 to 10), so the numbers are noisy; expect roughly 1.0 to 1.5 times the plain run time.
-  Leave-one-out and other many-split evaluations of leaky data cost more, because every split is
-  analysed.
+  Models that make many small fits inside each fold cost more: a `BaggingRegressor` of 20 pipelines
+  of a scaler and a ridge regression took 1.57 to 1.77 times the plain run time on 300 to 20,000
+  rows of 3 or 5 features (one run of the same script, load average about 3). Leave-one-out and
+  other many-split evaluations of leaky data cost more as well, because every split is analysed.
 - When an internal step fails (for example an input type it cannot fingerprint), foldleak skips
   that step and emits one `RuntimeWarning` per kind of failure instead of failing silently.
 - Warnings that scikit-learn raises inside an instrumented method may point at foldleak's wrapper
   instead of your line.
 - The hooks use private scikit-learn functions (`check_cv`, `_fit_and_score`, `_fit_and_predict`
-  in `sklearn.model_selection`); `enable()` warns if a future version moves them.
+  in `sklearn.model_selection`, and `_safe_indexing`); `enable()` warns if a future version moves
+  the first three.
+
+### Data with few different rows
+
+`python benchmarks/repeated_rows.py` simulates models that fit a scaler inside their own `fit` and
+counts the evaluations with a finding. Each cell gives the number among 20 data sets of 60 / 300 /
+1,000 rows. Values are drawn evenly, `y` holds two classes of equal size, and the evaluation is a
+5-fold `cross_val_score` unless the table says otherwise. All of the ways in the first table leak:
+
+| The scaler is fitted on | 1 yes/no | 1 x 3 levels | 2 x 3 levels | 3 x 3 levels | 6 yes/no | 2 x 5 levels | 3 x 10 levels |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `X` and other rows | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X`, gaps (10%) filled with the median | 19 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| larger array, 75% of it evaluated, taken with `train_test_split` | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `df[features]`, 75% of `df` evaluated, taken with `df.sample` | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` shuffled | 0 / 16 / 19 | 19 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` sorted | 0 / 16 / 19 | 19 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` shuffled, next to other rows | 0 / 16 / 19 | 19 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` twice, shuffled | 0 / 0 / 0 | 0 / 0 / 0 | 3 / 0 / 0 | 20 / 1 / 0 | 20 / 19 / 0 | 20 / 0 / 0 | 20 / 20 / 20 |
+| `X` shuffled, after a `SimpleImputer` (5% gaps) | 14 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` shuffled, 2 folds | 0 / 0 / 0 | 0 / 20 / 19 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` shuffled, one test set of 10% | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 19 / 20 | 13 / 20 / 20 | 19 / 20 / 20 | 9 / 20 / 20 | 20 / 20 / 20 |
+| `X[order]`, `order` a variable, one test set of 10% | 0 / 20 / 20 | 0 / 20 / 20 | 17 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` shuffled, leave-one-out (at most 300 rows) | 0 / 0 / 0 | 0 / 0 / 0 | 1 / 0 / 0 | 20 / 0 / 0 | 20 / 19 / 19 | 20 / 0 / 0 | 20 / 20 / 20 |
+| `X` shuffled, 5 bootstrap training sets | 0 / 0 / 0 | 0 / 0 / 0 | 5 / 0 / 0 | 20 / 2 / 0 | 20 / 20 / 0 | 20 / 0 / 0 | 20 / 20 / 20 |
+| `X.copy()`, one test set of 10% | 0 / 20 / 20 | 0 / 20 / 20 | 17 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X` and other rows, one test set of 10% | 0 / 20 / 20 | 0 / 20 / 20 | 17 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| training and test rows, one test set of 10% | 0 / 20 / 20 | 0 / 20 / 20 | 17 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| a random half of `X` | 0 / 0 / 0 | 0 / 0 / 0 | 4 / 0 / 0 | 19 / 6 / 1 | 20 / 20 / 20 | 20 / 10 / 1 | 20 / 20 / 20 |
+| a random 90% of `X` | 0 / 0 / 0 | 0 / 0 / 0 | 3 / 0 / 0 | 20 / 1 / 0 | 20 / 20 / 0 | 20 / 0 / 0 | 20 / 20 / 20 |
+| a bootstrap of `X` | 0 / 0 / 0 | 0 / 0 / 0 | 2 / 0 / 0 | 20 / 1 / 0 | 20 / 18 / 0 | 20 / 0 / 0 | 20 / 20 / 20 |
+| `X[::2].copy()` | 0 / 0 / 0 | 0 / 0 / 0 | 3 / 0 / 0 | 20 / 1 / 0 | 20 / 19 / 0 | 20 / 0 / 0 | 20 / 20 / 20 |
+| the rows of one class, `X[y == 1]` | 0 / 0 / 0 | 0 / 0 / 0 | 2 / 0 / 0 | 20 / 9 / 1 | 20 / 20 / 19 | 20 / 9 / 3 | 20 / 20 / 20 |
+| larger array, 75% of it picked at random and evaluated | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 20 / 20 / 0 | 20 / 20 / 20 | 17 / 20 / 0 | 20 / 20 / 20 |
+| training rows and 5 of the test rows | 0 / 0 / 0 | 0 / 0 / 0 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| `X`, gaps (10%) filled with the median, shuffled | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 4 / 0 / 0 | 0 / 0 / 0 | 5 / 0 / 0 | 7 / 15 / 0 |
+| sorted `X`, copied | 0 / 0 / 0 | 0 / 0 / 0 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+| sorted `X`, twice in a row | 0 / 0 / 0 | 0 / 0 / 0 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 | 20 / 20 / 20 |
+
+Version 0.1.0 reported most of the cells that are low here, and on the same data also correct code
+such as a bootstrap of the training rows.
+
+None of the ways in the second table leaks:
+
+| The scaler is fitted on | 1 yes/no | 1 x 3 levels | 2 x 3 levels | 3 x 3 levels | 6 yes/no | 2 x 5 levels | 3 x 10 levels |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| a bootstrap of the training rows | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows filled up with repeats to the size of `X` | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows, gaps (10%) filled with the median | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows, gaps (10%) filled with 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows clipped at the 10% and 90% quantiles | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows clipped and shuffled | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 1 / 0 / 0 | 1 / 0 / 0 |
+| other data of the same size, a variable of the script | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| other data of the same size, made inside `fit` | 0 / 2 / 0 | 0 / 0 / 0 | 3 / 0 / 0 | 1 / 1 / 0 | 0 / 13 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| training rows, each column shuffled by itself | 0 / 0 / 0 | 0 / 0 / 0 | 3 / 0 / 0 | 5 / 1 / 0 | 0 / 13 / 0 | 4 / 0 / 0 | 0 / 0 / 0 |
+| training rows, each column sorted by itself | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 10 / 1 / 0 | 5 / 3 / 0 | 7 / 0 / 0 | 0 / 0 / 0 |
 
 ## Related tools
 

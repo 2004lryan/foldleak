@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import pickle
 import sys
 import warnings
@@ -373,6 +374,9 @@ def _emit(new_findings) -> None:
     if not new_findings:
         return
     if STORE.action == "raise":
+        if LOCAL.folds:  # scikit-learn would take an error here for a failed fit
+            LOCAL.pending.extend(new_findings)
+            return
         raise LeakageError(new_findings)
     if STORE.action == "warn":
         for f in new_findings:
@@ -592,29 +596,32 @@ def fold_context(X, y, train, test) -> FoldContext | None:
     return ctx
 
 
-def _rows_beyond_repeats(ctx: FoldContext, values, counts, table):
+def _rows_beyond_repeats(ctx: FoldContext, fps, table) -> tuple[int, float]:
     """Test rows that a fit must have seen if its rows are not all repeated training rows.
 
     A fit on n rows that holds k copies of the training rows has n - k * n_train
     rows left. If these are other rows of ``table``, no value occurs more often
     than its k * train + other copies. Repeated training rows could stay within
-    the same limits, but only by chance. Returns (test rows, that chance), or
-    None when the limits are broken.
+    the same limits, but only by chance. Returns (test rows, that chance).
     """
-    names, inverse = np.unique(np.concatenate([values, table.fps]), return_inverse=True)
+    values, counts = np.unique(fps, return_counts=True)
+    names = table.names
+    at = np.minimum(np.searchsorted(names, values), len(names) - 1)
+    if not np.array_equal(names[at], values):
+        return 0, 1.0
     held = np.zeros(len(names), dtype=np.int64)
-    held[inverse[: len(values)]] = counts
+    held[at] = counts
     evaluated = np.searchsorted(names, ctx.uniq)  # the table has every evaluated row
     train, test = np.zeros_like(held), np.zeros_like(held)
     train[evaluated], test[evaluated] = ctx.train_counts, ctx.test_counts
-    others = np.maximum(np.bincount(inverse[len(values) :], minlength=len(names)) - train, 0)
+    others = np.maximum(table.counts - train, 0)
     n, n_train = int(counts.sum()), len(ctx.train_fps)
     k = max(1, -((int(others.sum()) - n) // n_train))
     left = n - k * n_train
     if left <= 0 or np.any(held > k * train + others):
-        return None
+        return 0, 1.0
     seen = int(np.clip(held - k * train - (others - test), 0, test).sum())
-    return (seen, _rows.chance_of_repeats(others, left)) if seen else None
+    return (seen, _rows.chance_of_repeats(others, left)) if seen else (0, 1.0)
 
 
 _MANY = 10
@@ -624,14 +631,14 @@ def _test_rows_seen(ctx: FoldContext, X, fps, frame) -> tuple[int, int, dict]:
     """The fewest and the most test rows a fit inside a fold can have seen.
 
     More copies of a value than the training rows hold prove nothing by
-    themselves: a bootstrap or an oversampler repeats training rows, and an
-    imputer can turn a training row into the value of a test row. Proof is:
+    themselves: a bootstrap or an oversampler repeats training rows, and
+    filling gaps can turn a training row into the value of a test row. Proof is:
 
-    - a test value that no training row has and no step of this split made;
+    - a test value that no training row has and that is no changed training row;
     - rows taken from data that existed before the fold, the evaluated data or
-      what it was taken from: the fit got that array, or a stretch of it row
-      for row (``_rows.seen_from``);
-    - row counts that repeated training rows cannot explain, but rows of that
+      what it was taken from, known by their origin, their labels, their
+      order, or as a changed copy of that data;
+    - row counts that repeats of training rows cannot explain, but rows of that
       data can (``_rows_beyond_repeats``).
 
     Also returns the evidence that one fold alone does not settle, by table.
@@ -645,39 +652,80 @@ def _test_rows_seen(ctx: FoldContext, X, fps, frame) -> tuple[int, int, dict]:
         return 0, 0, {}
     at_most = np.minimum(test, counts)
     most = int(at_most.sum())
-    made = np.isin(values, np.concatenate(ctx.made)) if ctx.made else np.zeros(len(values), dtype=bool)
-    unseen = (test > 0) & (train == 0) & ~made
+    ev = ctx.ev
+    own = _rows.evaluated_table(ev)
+
+    shared = _rows.rows_by_origin(X, fps, ev.X, ev.fps)
+    if shared is not None:
+        seen = int(np.count_nonzero(shared[ctx.test]))
+        return seen, seen, {}
+    original = _rows.before_shuffling(X)
+    if original is not None:  # easier to recognise in its own order
+        X, fps = original, fp.fingerprints(original)
+    weak: dict = {}
+    labelled = _rows.rows_by_label(ctx, X)
+    if labelled is not None and (labelled >= 0).any():
+        same = _rows.seen_by_label(ctx, own, X, fps, labelled)
+        if same is not None:
+            if same[0] == 0 or same[1] < _rows.RULED_OUT:
+                return same[0], same[0], {}
+            weak["labels"] = (*same, same[0])
+    changed = _rows.changed_training_rows(ctx, X, fps)
+    if changed is not None and len(changed):
+        ctx.made.append(np.unique(changed))
+        if len(fps) == len(ctx.train):
+            return 0, 0, {}
+
+    unseen = (test > 0) & (train == 0)
+    if ctx.made:
+        unseen &= ~np.isin(values, np.concatenate(ctx.made))
+    if unseen.any():
+        only_test = (ctx.train_counts == 0) & (ctx.test_counts > 0)
+        like, removed = _rows.rows_like_changed_ones(ctx, X, ctx.uniq[only_test])
+        unseen &= ~np.isin(values, ctx.uniq[only_test][like])
     seen = int(at_most[unseen].sum())
     if seen and not evaluated.all():
         # Training rows changed by hand can equal a few of the test rows, not all of them.
-        n_unseen = np.count_nonzero((ctx.train_counts == 0) & (ctx.test_counts > 0))
-        if ctx.made_unknown or np.count_nonzero(unseen) < max(_MANY, n_unseen):
+        if ctx.made_unknown or np.count_nonzero(unseen) < max(_MANY, np.count_nonzero(~like & ~removed)):
             seen = 0
 
-    by_counts = not (ctx.made or ctx.made_unknown or _rows.in_training_order(fps, ctx.train_fps))
-    weak: dict = {}
-    arrays = None
-    table = _rows.evaluated_table(ctx.ev)
-    others = iter(())
-    while table is not None:
-        from_table, exact, chance = _rows.seen_from(ctx, table, X, fps)
-        if exact:
-            return from_table, from_table, {}
-        if chance >= _rows.RULED_OUT and by_counts:
-            beyond = _rows_beyond_repeats(ctx, values, counts, table)
-            if beyond is not None and beyond[1] < chance:
-                from_table, chance = beyond
-        if from_table > 0:
-            if chance < _rows.RULED_OUT:
-                return max(seen, from_table), most, {}
-            weak[id(table)] = (from_table, chance, most)
-        if arrays is None:
-            arrays = _rows.outside_arrays(frame)
-            others = _rows.outside_tables(ctx, arrays)
-        table = next(others, None)
-    if seen and _rows.only_unrelated(ctx, arrays, fps):
-        return 0, 0, {}
+    repeated = _rows.in_training_order(fps, ctx.train_fps)
+    arrays = _rows.outside_arrays(ctx, frame)
+    rest, found = None, []
+    for table in itertools.chain([own], _rows.outside_tables(ctx, arrays)):
+        if table is not own:
+            by_origin = _rows.seen_by_origin(ctx, table, X, fps)
+            if by_origin is not None and (by_origin or table.exact):
+                return by_origin, by_origin if table.exact else most, {}
+        elif not repeated:
+            rest = _rows.without_other_data(ctx, arrays, fps)
+        for kind, (from_table, chance) in _signs(ctx, table, X, fps, rest, arrays, repeated):
+            if from_table > 0:
+                if chance < _rows.RULED_OUT:
+                    return max(seen, from_table), most, {}
+                found.append((chance, kind, id(table), from_table))
+    if seen or found:
+        outside, other = _rows.other_data(ctx, arrays, X, fps)
+        if original is None and _rows.is_unrelated(ctx, X, other):
+            seen = 0
+        # Such data is the same in every fold: a likeness to the evaluated data is one coincidence.
+        for chance, kind, table, rows in sorted(found):
+            if table not in weak and not (outside and kind in ("counts", "order", "changed")):
+                weak[table] = (rows, chance, most)
     return seen, most, weak
+
+
+def _signs(ctx: FoldContext, table, X, fps, rest, arrays, repeated):
+    """Every kind of evidence that the fit got rows of ``table``: (kind, (test rows, chance))."""
+    yield "order", _rows.seen_in_order(ctx, table, fps)
+    if not repeated:
+        yield "counts", _rows_beyond_repeats(ctx, fps, table)
+    if rest is not None:
+        yield "order of the rest", _rows.seen_in_order(ctx, table, rest)
+        yield "counts of the rest", _rows_beyond_repeats(ctx, rest, table)
+    yield "numbers", _rows.seen_by_numbers(ctx, table, fps, arrays)
+    if not repeated:
+        yield "changed", _rows.seen_in_changed_copy(ctx, table, X, fps)
 
 
 def _settled_by_folds(ctx: FoldContext, where, weak: dict) -> list:
@@ -716,7 +764,10 @@ def _rows_text(seen: int, most: int) -> str:
 def check_fit_in_fold(ctx: FoldContext, name, est, X, in_fps, y_passed, site: CallSite, frame) -> None:
     if len(in_fps) == 0:
         return
-    seen, most, weak = _test_rows_seen(ctx, X, in_fps, frame)
+    # A pipeline and its first step are fitted on the same rows: look at them once.
+    if ctx.last is None or ctx.last[0] is not in_fps:
+        ctx.last = (in_fps, _test_rows_seen(ctx, X, in_fps, frame))
+    seen, most, weak = ctx.last[1]
     rows_by_fold = [(ctx.fold, seen, most)] if seen > 0 else []
     if not rows_by_fold:
         rows_by_fold = _settled_by_folds(ctx, (type(est).__name__, site), weak)

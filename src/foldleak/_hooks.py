@@ -123,12 +123,21 @@ def _run_in_fold(name, args, kwargs):
         ctx = None
     if ctx is None:
         return orig(*args, **kwargs)
-    LOCAL.folds.append(replace(ctx, made=[]))  # ctx is shared by every candidate of a search
+    # ctx is shared by every candidate of a search
+    LOCAL.folds.append(replace(ctx, made=[], arrays={}, taken=[]))
     try:
-        return orig(*args, **kwargs)
+        out = orig(*args, **kwargs)
     finally:
         LOCAL.folds.pop()
         fp.clear_cache()
+        pending = []
+        if not LOCAL.folds:
+            pending, LOCAL.pending = LOCAL.pending, []
+    if pending:
+        from ._findings import LeakageError
+
+        raise LeakageError(pending)
+    return out
 
 
 def _fit_and_score(*args, **kwargs):
@@ -144,11 +153,23 @@ def _safe_indexing(X, indices, *, axis=0):
     from sklearn.utils import _safe_indexing as original
 
     out = original(X, indices, axis=axis)
-    if STORE.enabled and not LOCAL.suspended and axis == 0 and fp.n_columns(out) is not None:
+    if STORE.enabled and not LOCAL.suspended and axis == 0 and _holds_rows(out):
         rows = np.asarray(indices)
-        if rows.dtype.kind in "iu" and len(out.shape) == 2:
+        if rows.dtype.kind in "iu":
             STORE.set_taken(out, X, rows)
+            if LOCAL.folds:
+                taken = LOCAL.folds[-1].taken
+                taken.append((X, rows))  # also keeps a temporary X until the fold ends
+                del taken[:-4]
     return out
+
+
+def _holds_rows(X) -> bool:
+    """Rows of features or texts, not a list or array of target values."""
+    shape = getattr(X, "shape", None)
+    if shape is None:
+        return isinstance(X, list) and len(X) > 0 and isinstance(X[0], (list, tuple, str))
+    return len(shape) == 2 or len(shape) == 1 and getattr(X.dtype, "kind", "O") in "OUS"
 
 
 # (module, attribute, hook, required). Older scikit-learn versions call check_cv from the

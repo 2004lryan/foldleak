@@ -69,6 +69,10 @@ class FoldContext:
     # Fingerprints of rows that transformers and resamplers made while this split was trained.
     made: list = field(default_factory=list)
     made_unknown: bool = False  # a step made rows that were not compared with the evaluated data
+    arrays: dict = field(default_factory=dict)  # see _rows.outside_arrays
+    # (array, row numbers) that shuffle and resample took inside the fold
+    taken: list = field(default_factory=list)
+    last: tuple | None = None  # the last fit input checked and the result
 
 
 @dataclass
@@ -82,6 +86,10 @@ class EvalContext:
     inverse: np.ndarray | None = None
     folds: dict = field(default_factory=dict)  # (len(train), test bytes) -> FoldContext
     y: Any = None
+    cells: tuple | None = None  # (values as floats,), see _rows.evaluated_cells
+    values: list | None = None  # the different values of each column and how often they occur
+    twins: list | None = None  # see _rows._twins
+    unique_labels: bool | None = None  # of a DataFrame's index
     table: Any = None  # the evaluated rows as a table, see _rows.Table
     # id(array) -> (weak reference, Table or None) for arrays that could hold the evaluated rows
     tables: dict = field(default_factory=dict)
@@ -106,6 +114,7 @@ class Store:
     # id(array) -> (weak reference, weak reference to the array its rows were taken from, row
     # numbers) for the results of train_test_split, shuffle and resample.
     taken: dict = field(default_factory=dict)
+    taken_lists: "OrderedDict[int, tuple]" = field(default_factory=OrderedDict)
     counter: Any = field(default_factory=lambda: itertools.count(1))
 
     def clear(self) -> None:
@@ -117,6 +126,7 @@ class Store:
             self.finding_index.clear()
             self.evaluations.clear()
             self.passthrough.clear()
+            self.taken_lists.clear()
             # ``taken`` stays: it holds no data and says nothing about fits.
 
     def next_id(self) -> int:
@@ -158,17 +168,25 @@ class Store:
                 del entries[key]
 
     def set_taken(self, obj, source, rows) -> None:
+        key = id(obj)
         try:
             ref, source_ref = weakref.ref(obj), weakref.ref(source)
-        except TypeError:
+        except TypeError:  # lists: keep the last few alive
+            with self.lock:
+                self.taken_lists[key] = (obj, source, rows)
+                self.taken_lists.move_to_end(key)
+                while len(self.taken_lists) > 8:
+                    self.taken_lists.popitem(last=False)
             return
-        key = id(obj)
         with self.lock:
             self.taken[key] = (ref, source_ref, rows)
         weakref.finalize(obj, self._drop, self.taken, key, ref)
 
     def taken_from(self, obj):
         """(the array, the row numbers) that the rows of ``obj`` were taken from, or None."""
+        entry = self.taken_lists.get(id(obj))
+        if entry is not None:
+            return entry[1:]
         entry = self.taken.get(id(obj))
         if entry is None or entry[0]() is not obj:
             return None
@@ -203,6 +221,7 @@ class _Local(threading.local):
         self.depth = 0
         self.suspended = False
         self.folds: list[FoldContext] = []
+        self.pending: list = []  # findings to raise when the fold has ended
 
 
 LOCAL = _Local()

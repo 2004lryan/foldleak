@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import PCA
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import BaggingRegressor
 from sklearn.feature_selection import SelectKBest, f_classif, f_regression
 from sklearn.impute import SimpleImputer
@@ -14,6 +15,7 @@ from sklearn.model_selection import (
     GridSearchCV,
     KFold,
     RandomizedSearchCV,
+    ShuffleSplit,
     StratifiedKFold,
     cross_val_predict,
     cross_val_score,
@@ -25,7 +27,7 @@ from sklearn.model_selection import (
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, PolynomialFeatures, StandardScaler
-from sklearn.utils import resample
+from sklearn.utils import resample, shuffle
 
 import foldleak
 from foldleak.preprocessing import MSC, SNV
@@ -401,11 +403,11 @@ def scaling(rows_to_fit):
     class Scaling(BaseEstimator):
         def fit(self, X_train, y_train):
             self.scaler_ = StandardScaler().fit(rows_to_fit(X_train))
-            self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
+            self.model_ = DummyRegressor().fit(X_train, y_train)
             return self
 
         def predict(self, X_new):
-            return self.model_.predict(self.scaler_.transform(X_new))
+            return self.model_.predict(X_new)
 
     return Scaling()
 
@@ -580,6 +582,334 @@ def test_bootstrap_oversampling_and_imputation_are_clean_on_part_of_the_data(lea
         cross_val_score(oversample, X_part, labels, cv=StratifiedKFold(5))
         cross_val_score(make_pipeline(SimpleImputer(), StandardScaler(), Ridge()), gaps, y_part, cv=KF)
     assert leak.report() == []
+
+
+def table_with_target(seed, n_columns=2, n_rows=300):
+    pd = pytest.importorskip("pandas")
+    rng, X, y = levels(n_rows, n_columns, seed)
+    df = pd.DataFrame(X, columns=[f"q{i}" for i in range(n_columns)])
+    return df.assign(target=y), list(df.columns)
+
+
+@pytest.mark.parametrize("n_columns", [2, 3])
+@pytest.mark.parametrize(
+    "take",
+    [
+        lambda df, seed: train_test_split(df, random_state=seed)[0],
+        lambda df, seed: df.sample(frac=0.75, random_state=seed),
+        lambda df, seed: df[df["target"] > -0.7],
+        lambda df, seed: df.iloc[:225],
+        lambda df, seed: df.sort_values("target"),
+    ],
+    ids=["train_test_split", "sample", "mask", "iloc", "sort_values"],
+)
+def test_features_of_a_table_that_also_holds_the_target(leak, take, n_columns):
+    pd = pytest.importorskip("pandas")
+    for seed in range(20):
+        df, features = table_with_target(seed, n_columns)
+        part = take(df, seed)
+        leak.clear()
+        cross_val_score(scaling(lambda A: df[features]), part[features], part["target"], cv=KF, scoring="r2")
+        (f,) = leak.report()
+        assert [o.rows_seen for o in f.folds] == [o.test_rows for o in f.folds] and len(f.folds) == 5
+        leak.clear()
+        rest = df.drop(part.index) if len(part) < len(df) else part[:0]
+        for rows in (
+            lambda A: A.sample(len(A), replace=True, random_state=seed),
+            lambda A: pd.concat([A, rest[features]]),
+        ):
+            cross_val_score(scaling(rows), part[features], part["target"], cv=KF, scoring="r2")
+        assert leak.report() == []
+
+
+def test_values_of_a_table_that_also_holds_the_target(leak):
+    for seed in range(20):
+        df, features = table_with_target(seed, 1)
+        part, _ = train_test_split(df, random_state=seed)
+        leak.clear()
+        cross_val_score(
+            scaling(lambda A: df[features].to_numpy()), part[features].to_numpy(), part["target"], cv=KF, scoring="r2"
+        )
+        assert len(leak.report()[0].folds) == 5
+        data = df.to_numpy()
+        train, _ = train_test_split(data, random_state=seed)
+        leak.clear()
+        cross_val_score(scaling(lambda A: data[:, :-1]), train[:, :-1], train[:, -1], cv=KF, scoring="r2")
+        assert len(leak.report()[0].folds) == 5
+
+
+@pytest.mark.parametrize("text", [False, True])
+@pytest.mark.parametrize("take", ["train_test_split", "mask"])
+def test_features_of_a_table_with_several_other_columns(leak, take, text):
+    for seed in range(20):
+        df, features = table_with_target(seed, 2)
+        df.insert(0, "id", np.arange(len(df)))
+        df.insert(2, "group", np.arange(len(df)) % 7)
+        if text:
+            df["group"] = df["group"].map("abcdefg".__getitem__)
+        if take == "mask":
+            part = df[df["target"] > -0.7]
+            rest = df[df["target"] <= -0.7]
+        else:
+            part, rest = train_test_split(df, random_state=seed)
+        part = part.reset_index(drop=True)
+        for evaluated, rows in (
+            (part[features], lambda A: df[features]),
+            (part[features].to_numpy(), lambda A: df[features].to_numpy()),
+        ):
+            leak.clear()
+            cross_val_score(scaling(rows), evaluated, part["target"], cv=KF, scoring="r2")
+            assert len(leak.report()[0].folds) == 5
+        leak.clear()
+        for rows in (
+            lambda A: rest[features].to_numpy(),
+            lambda A: np.r_[A, rest[features].to_numpy()],
+            lambda A: A[np.random.default_rng(seed).integers(0, len(A), len(df))],
+        ):
+            cross_val_score(scaling(rows), part[features].to_numpy(), part["target"], cv=KF, scoring="r2")
+        assert leak.report() == []
+
+
+@pytest.mark.parametrize("take", ["train_test_split", "sample", "mask"])
+def test_values_of_a_table_with_equal_rows(leak, take):
+    for seed in range(20):
+        df, features = table_with_target(seed, 1)
+        df["target"] = (df["target"] > 0).astype(float)
+        part = {
+            "train_test_split": lambda: train_test_split(df, random_state=seed)[0],
+            "sample": lambda: df.sample(frac=0.75, random_state=seed),
+            "mask": lambda: df[np.random.default_rng(seed).random(len(df)) < 0.75],
+        }[take]()
+        leak.clear()
+        cross_val_score(
+            scaling(lambda A: df[features].to_numpy()), part[features].to_numpy(), part["target"], cv=KF, scoring="r2"
+        )
+        assert len(leak.report()[0].folds) == 5
+        leak.clear()
+        only, target = df[features], part["target"]
+        part = only.loc[part.index]
+        cross_val_score(scaling(lambda A: only.to_numpy()), part.to_numpy(), target, cv=KF, scoring="r2")
+        assert len(leak.report()[0].folds) == 5
+
+
+class Study:
+    """Data kept as attributes of an object."""
+
+    def __init__(self, X, y):
+        self.X, self.y = X, y
+
+    def evaluate(self, take, seed):
+        X, y = take(self.X, self.y, 225, seed)
+        cross_val_score(scaling(lambda X_train: self.X), X, y, cv=KF, scoring="r2")
+
+
+@pytest.mark.parametrize("take", [taken_by_slice, taken_by_split, taken_by_mask])
+@pytest.mark.parametrize("n_columns", [2, 3])
+def test_data_kept_in_attributes(leak, take, n_columns):
+    for seed in range(20):
+        leak.clear()
+        Study(*levels(300, n_columns, seed)[1:]).evaluate(take, seed)
+        assert len(leak.report()[0].folds) == 5
+
+
+def test_data_kept_in_lists(leak):
+    for seed in range(20):
+        _, X, y = levels(300, 2, seed)
+        rows = X.tolist()
+        part, rest, target, _ = train_test_split(rows, y.tolist(), random_state=seed)
+        leak.clear()
+        cross_val_score(scaling(lambda A: rows), part, target, cv=KF, scoring="r2")
+        cross_val_score(scaling(lambda A: rows), rows[:225], y[:225], cv=KF, scoring="r2")
+        assert [len(f.folds) for f in leak.report()] == [5, 5]
+        leak.clear()
+        cross_val_score(scaling(lambda A: A + A[:50]), part, target, cv=KF, scoring="r2")
+        cross_val_score(scaling(lambda A: A + rest), part, target, cv=KF, scoring="r2")
+        assert leak.report() == []
+
+
+CONTAINERS = {
+    "array": np.array,
+    "fortran": np.asfortranarray,
+    "integers": lambda A: A.astype(int),
+    "list": lambda A: A.tolist(),
+    "frame": lambda A: pytest.importorskip("pandas").DataFrame(A),
+    "labelled": lambda A: pytest.importorskip("pandas").DataFrame(A).set_index(np.arange(len(A)).astype(str)),
+    "csr": lambda A: pytest.importorskip("scipy.sparse").csr_matrix(A),
+}
+
+
+@pytest.mark.parametrize("evaluated", CONTAINERS)
+@pytest.mark.parametrize("fitted", CONTAINERS)
+def test_every_pair_of_containers(leak, evaluated, fitted):
+    rng, X, y = levels(90, 2, 0)
+    table = np.c_[X, y]
+    lists = table.tolist()  # noqa: F841
+
+    class Peeking(BaseEstimator):
+        def fit(self, A, b):
+            StandardScaler(with_mean=False).fit(everything)
+            return self
+
+        def predict(self, A):
+            return np.zeros(A.shape[0] if hasattr(A, "shape") else len(A))
+
+    everything = CONTAINERS[fitted](X)
+    for rows in (np.arange(90), np.arange(68), rng.permutation(90)[:68]):
+        part = table[rows]  # noqa: F841  the evaluated rows with the target
+        leak.clear()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="foldleak:")  # a step of the check failed
+            cross_val_score(Peeking(), CONTAINERS[evaluated](X[rows]), y[rows], cv=KF, scoring=lambda *_: 0.0)
+        assert len(leak.report()[0].folds) == 5
+
+
+def test_copies_of_lists(leak):
+    for seed in range(20):
+        rng, X, y = levels(300, 2, seed)
+        rows = X.tolist()
+        part, rest, target, _ = train_test_split(rows, y.tolist(), random_state=seed)
+        picked = rng.permutation(300)[:225]
+        by_hand = [list(rows[i]) for i in picked]
+        twin = np.asarray(by_hand)  # noqa: F841  the evaluated rows once more, as an array
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # also when a step of the check fails
+            for data, goal in ((rows, y), (part, target), (by_hand, y[picked])):
+                for fitted in (lambda A: [list(row) for row in rows], lambda A: A + [list(row) for row in rows]):
+                    leak.clear()
+                    cross_val_score(scaling(fitted), data, goal, cv=KF, scoring="r2")
+                    assert len(leak.report()[0].folds) == 5
+            leak.clear()
+            cross_val_score(scaling(lambda A: [list(row) for row in A + A]), part, target, cv=KF, scoring="r2")
+            cross_val_score(scaling(lambda A: A + [list(row) for row in rest]), part, target, cv=KF, scoring="r2")
+            assert leak.report() == []
+
+
+def most_frequent(A):
+    values, counts = np.unique(A[~np.isnan(A)], return_counts=True)
+    return values[counts.argmax()]
+
+
+@pytest.mark.parametrize("n_rows, n_columns, n_levels", [(60, 4, 2), (100, 3, 3), (200, 2, 5), (300, 3, 4), (300, 2, 10)])
+def test_training_rows_changed_by_hand_are_clean(leak, n_rows, n_columns, n_levels):
+    pd = pytest.importorskip("pandas")
+    clip = lambda A: np.clip(A, *np.quantile(A, [0.1, 0.9], axis=0))  # noqa: E731
+    for seed in range(20):
+        rng, X, y = levels(n_rows, n_columns, seed, n_levels)
+        gaps = np.where(rng.random(X.shape) < 0.1, np.nan, X)
+        frame = pd.DataFrame(gaps)
+        for data, change in (
+            (gaps, lambda A: np.where(np.isnan(A), np.nanmedian(A, axis=0), A)),
+            (gaps, lambda A: np.where(np.isnan(A), most_frequent(A), A)),
+            (gaps, lambda A: np.nan_to_num(A)[rng.integers(0, len(A), len(A))]),
+            (frame, lambda A: A.fillna(A.median())),
+            (frame, lambda A: A.fillna(A.mode().iloc[0])),
+            (frame, lambda A: A.ffill().bfill()),
+            (frame, lambda A: A.fillna(0)),
+            (X, clip),
+            (X, lambda A: np.clip(A, 0, 1)),
+            (pd.DataFrame(X), lambda A: A.clip(0, 1).sample(frac=1, random_state=0)),
+            (X, lambda A: clip(A)[rng.permutation(len(A))]),
+            (X, lambda A: (np.round(A / 2) * 2)[rng.integers(0, len(A), len(A))]),
+            (gaps, lambda A: np.clip(A, 0, 1)[rng.permutation(len(A))]),
+        ):
+            cross_val_score(scaling(change), data, y, cv=KF, scoring=lambda *_: 0.0)
+    assert leak.report() == []
+
+
+@pytest.mark.parametrize("kind", ["continuous", "3 levels"])
+def test_changed_copies_of_all_rows_are_reported(leak, kind):
+    pd = pytest.importorskip("pandas")
+    for seed in range(20):
+        rng, X, y = levels(300, 3, seed)
+        if kind == "continuous":
+            X = rng.normal(size=X.shape)
+        gaps = np.where(rng.random(X.shape) < 0.1, np.nan, X)
+        filled = np.where(np.isnan(gaps), np.nanmedian(gaps, axis=0), gaps)
+        frame = pd.DataFrame(gaps)
+        part, _, target, _ = train_test_split(frame, y, random_state=seed)
+        for data, goal, rows in (
+            (gaps, y, lambda A: filled),
+            (gaps, y, lambda A: filled[: len(A)]),  # as many rows as the training part
+            (frame, y, lambda A: frame.fillna(frame.median())),
+            (part, target, lambda A: frame.fillna(frame.median())),
+            (X, y, lambda A: np.clip(X, *np.quantile(X, [0.1, 0.9], axis=0))),
+            *([(gaps, y, lambda A: filled[rng.permutation(300)])] if kind == "continuous" else []),
+        ):
+            leak.clear()
+            cross_val_score(scaling(rows), data, goal, cv=KF, scoring=lambda *_: 0.0)
+            assert names(leak.report()) == ["StandardScaler"]
+
+
+def test_rows_partly_in_line_with_the_training_rows_are_no_changed_copy(leak):
+    # In the middle folds the first rows are training rows in place, the others are not.
+    X = np.random.default_rng(0).normal(size=(300, 3))
+    cross_val_score(scaling(lambda A: X[: len(A)].copy()), X, X[:, 0], cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert [(o.fold, o.rows_seen) for o in f.folds] == [(1, 60), (2, 60), (3, 60), (4, 60)]
+
+
+@pytest.mark.parametrize("cv", [KF, KFold(5, shuffle=True, random_state=0), KFold(10)], ids=str)
+@pytest.mark.parametrize("n_levels, n_columns", [(2, 1), (3, 1), (2, 2)])
+def test_other_data_of_the_same_size_is_clean(leak, cv, n_levels, n_columns):
+    # Equal row counts of an array that every fold gets are one coincidence, not one per fold.
+    for seed in range(100):
+        rng, X, y = levels(100, n_columns, seed, n_levels)
+        other = rng.integers(0, n_levels, size=X.shape).astype(float)
+        cross_val_score(scaling(lambda A: other), X, y, cv=cv, scoring="r2")
+    assert leak.report() == []
+
+
+def test_a_second_copy_of_the_data_does_not_taint_repeated_training_rows(leak):
+    pd = pytest.importorskip("pandas")
+    for seed in range(40):
+        rng, X, y = levels(300, 1, seed)
+        frame = pd.DataFrame(X)  # noqa: F841  the same rows, in another variable
+        for cv in (KF, KFold(10)):
+            cross_val_score(
+                scaling(lambda A: np.r_[A, A[rng.integers(0, len(A), 300 - len(A))]]), X, y, cv=cv, scoring="r2"
+            )
+    assert leak.report() == []
+
+
+def test_shuffled_data_after_a_step_or_next_to_other_data(leak):
+    for seed in range(20):
+        rng, X, y = levels(300, 2, seed)
+        order = rng.permutation(300)
+        other = rng.integers(0, 3, size=(150, 2)).astype(float)
+        for model in (
+            make_pipeline(StandardScaler(), scaling(lambda A: X[rng.permutation(300)])),
+            scaling(lambda A: np.r_[X[order], other]),
+            scaling(lambda A: np.r_[X[rng.permutation(300)], other]),
+            scaling(lambda A: np.r_[shuffle(X, random_state=seed), other]),
+            scaling(lambda A: shuffle(np.r_[X, other], random_state=seed)),
+        ):
+            leak.clear()
+            cross_val_score(model, X, y, cv=KF, scoring="r2")
+            assert len(leak.report()[0].folds) == 5
+        leak.clear()
+        small = ShuffleSplit(1, test_size=0.1, random_state=seed)
+        cross_val_score(scaling(lambda A: X[order]), X, y, cv=small, scoring="r2")
+        assert len(leak.report()) == 1
+
+
+def test_raise_mode_inside_a_fold():
+    X = np.random.default_rng(0).normal(size=(50, 3))
+    foldleak.clear()
+    try:
+        with foldleak.enable(action="raise"):
+            for error_score in (np.nan, "raise"):
+                with pytest.raises(foldleak.LeakageError) as info:
+                    cross_val_score(
+                        scaling(lambda A: X), X, X[:, 0], cv=KF, scoring="r2", error_score=error_score
+                    )
+                assert info.value.findings[0].kind == "fitted-during-evaluation"
+                foldleak.clear()
+            inner = GridSearchCV(scaling(lambda A: X), {}, cv=3, scoring="r2")
+            with pytest.raises(foldleak.LeakageError):
+                cross_val_score(inner, X, X[:, 0], cv=KF, scoring="r2")
+            cross_val_score(make_pipeline(StandardScaler(), Ridge()), X, X[:, 0], cv=KF)
+    finally:
+        foldleak.clear()
 
 
 def test_training_rows_repeated_in_a_fixed_order_are_clean(leak):
