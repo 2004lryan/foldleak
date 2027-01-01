@@ -19,11 +19,13 @@ from sklearn.model_selection import (
     cross_val_score,
     cross_validate,
     learning_curve,
+    train_test_split,
     validation_curve,
 )
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, PolynomialFeatures, StandardScaler
+from sklearn.utils import resample
 
 import foldleak
 from foldleak.preprocessing import MSC, SNV
@@ -350,7 +352,7 @@ def test_fit_during_fold_on_most_rows_is_reported_despite_duplicates(
 
 def test_row_count_says_at_least_only_when_it_is_a_lower_bound(leak):
     _, X, y = low_cardinality(3)
-    cross_val_score(peeking_ridge(X[10:]), X, y, cv=KF, scoring="r2")
+    cross_val_score(peeking_ridge(X[10:].copy()), X, y, cv=KF, scoring="r2")
     cross_val_score(peeking_ridge(X), X, y, cv=KF, scoring="r2")
     few, everything = leak.report()
     assert f"saw at least {few.folds[0].rows_seen} of the 60 rows" in few.message
@@ -393,13 +395,210 @@ def test_training_rows_repeated_by_hand_are_clean(leak, n_columns, n_extra):
     assert leak.report() == []
 
 
-def test_fit_during_fold_on_test_rows_is_reported_after_an_imputer(leak):
-    rng, X, y = low_cardinality(6)
-    X[rng.random(X.shape) < 0.08] = np.nan
+def scaling(rows_to_fit):
+    """A model that fits a scaler on ``rows_to_fit(X_train)``."""
 
-    cross_val_score(make_pipeline(SimpleImputer(), peeking_ridge(X)), X, y, cv=KF, scoring="r2")
+    class Scaling(BaseEstimator):
+        def fit(self, X_train, y_train):
+            self.scaler_ = StandardScaler().fit(rows_to_fit(X_train))
+            self.model_ = Ridge().fit(self.scaler_.transform(X_train), y_train)
+            return self
+
+        def predict(self, X_new):
+            return self.model_.predict(self.scaler_.transform(X_new))
+
+    return Scaling()
+
+
+def levels(n_rows, n_columns, seed, n_levels=3):
+    rng = np.random.default_rng([seed, n_rows, n_columns])
+    X = rng.integers(0, n_levels, size=(n_rows, n_columns)).astype(float)
+    return rng, X, rng.normal(size=n_rows)
+
+
+def taken_by_slice(X, y, n, seed):
+    return X[:n], y[:n]
+
+
+def taken_by_split(X, y, n, seed):
+    X_part, _, y_part, _ = train_test_split(X, y, train_size=n, random_state=seed)
+    return X_part, y_part
+
+
+def taken_by_mask(X, y, n, seed):
+    keep = np.zeros(len(X), dtype=bool)
+    keep[np.random.default_rng(seed).permutation(len(X))[:n]] = True
+    return X[keep], y[keep]
+
+
+@pytest.mark.parametrize("take", [taken_by_slice, taken_by_split, taken_by_mask])
+@pytest.mark.parametrize("n_rows, n_columns", [(301, 2), (301, 3), (1000, 3), (1000, 4)])
+def test_fit_during_fold_on_the_data_the_evaluated_rows_were_taken_from(
+    leak, take, n_rows, n_columns
+):
+    for seed in range(3):
+        _, X, y = levels(n_rows, n_columns, seed)
+        for left_out in (1, 20, 100):
+            X_part, y_part = take(X, y, n_rows - left_out, seed)
+            peeks = {
+                "all": lambda X_train: X,
+                "besides": lambda X_train: np.r_[X_train, X],
+                "copy": lambda X_train: X.copy(),
+                "most": lambda X_train: X[:-1],
+            }
+            for name, rows in peeks.items():
+                leak.clear()
+                cross_val_score(scaling(rows), X_part, y_part, cv=KF, scoring="r2")
+                assert names(leak.report()) == ["StandardScaler"], (name, seed, left_out)
+                assert len(leak.report()[0].folds) == 5
+
+
+@pytest.mark.parametrize("n_columns", [1, 3])
+def test_row_count_is_exact_when_the_fit_got_a_known_array(leak, n_columns):
+    _, X, y = levels(301, n_columns, 0)
+    X_part, _, y_part, _ = train_test_split(X, y, random_state=0)
+    for X_eval, y_eval in ((X[:200], y[:200]), (X_part, y_part)):
+        leak.clear()
+        cross_val_score(scaling(lambda X_train: X), X_eval, y_eval, cv=KF, scoring="r2")
+        (f,) = leak.report()
+        assert [o.rows_seen for o in f.folds] == [o.test_rows for o in f.folds]
+        assert "at least" not in f.message
+
+
+def test_source_recognised_by_its_labels(leak):
+    # The rows were selected in a function, so their row numbers are gone.
+    def part(X, y, seed):
+        chosen = np.random.default_rng(seed).permutation(len(X))[:200]
+        return X[chosen], y[chosen]
+
+    _, X, y = levels(301, 1, 0)
+    cross_val_score(scaling(lambda X_train: X), *part(X, y, 0), cv=KF, scoring="r2")
     (f,) = leak.report()
-    assert f.estimator == "StandardScaler" and len(f.folds) == 5
+    assert [o.rows_seen for o in f.folds] == [40] * 5
+
+
+def test_source_recognised_by_the_rows_held_out(leak):
+    def split(X, seed):
+        order = np.random.default_rng(seed).permutation(len(X))
+        return X[order[:200]], X[order[200:]]
+
+    for seed in range(5):
+        _, X, _ = levels(301, 2, seed)
+        X_part, X_rest = split(X, seed)
+        labels = np.arange(200) % 2
+        leak.clear()
+        cross_val_score(scaling(lambda X_train: X), X_part, labels, cv=KF, scoring="r2")
+        assert [o.rows_seen for o in leak.report()[0].folds] == [40] * 5
+        leak.clear()
+        cross_val_score(scaling(lambda X_train: X_rest), X_part, labels, cv=KF, scoring="r2")
+        assert leak.report() == []
+
+
+@pytest.mark.parametrize("left_out", [60, 100])
+def test_fits_on_rows_that_were_not_evaluated_are_clean(leak, left_out):
+    # Their values equal test rows; what was split off before cross-validation is no leak.
+    for seed in range(5):
+        for n_columns in (1, 2, 4, 6):
+            _, X, y = levels(301, n_columns, seed)
+            X_part, X_rest, y_part, _ = train_test_split(X, y, test_size=left_out, random_state=seed)
+            tail = X[-left_out:]
+            for rows in (lambda X_train: X_rest, lambda X_train: np.r_[X_train, X_rest]):
+                cross_val_score(scaling(rows), X_part, y_part, cv=KF, scoring="r2")
+            for rows in (lambda X_train: tail, lambda X_train: np.r_[X_train, tail]):
+                cross_val_score(scaling(rows), X[:-left_out], y[:-left_out], cv=KF, scoring="r2")
+    assert leak.report() == []
+
+
+def test_evaluated_rows_selected_by_row_numbers_or_labels(leak):
+    pd = pytest.importorskip("pandas")
+    rng, X, y = levels(301, 1, 0)
+    chosen = rng.permutation(301)[:200]
+    frame = pd.DataFrame(X)
+    part = frame.sample(200, random_state=0)
+    cross_val_score(scaling(lambda X_train: X), X[chosen], y[chosen], cv=KF, scoring="r2")
+    cross_val_score(scaling(lambda X_train: frame), part, y[part.index], cv=KF, scoring="r2")
+    keep = rng.random(301) < 0.7
+    half = resample(X, random_state=0)
+    cross_val_score(scaling(lambda X_train: half), X[keep], y[keep], cv=KF, scoring="r2")
+    assert [len(f.folds) for f in leak.report()] == [5, 5, 5]
+    assert all("at least" not in f.message for f in leak.report())
+
+
+@pytest.mark.parametrize("kind", ["continuous", "3 levels"])
+def test_fit_during_fold_on_evaluated_and_other_rows(leak, kind):
+    rng, X, y = levels(300, 3, 0)
+    U = rng.integers(0, 3, size=(50, 3)).astype(float)
+    if kind == "continuous":
+        X, U = rng.normal(size=(300, 3)), rng.normal(size=(50, 3))
+    for rows in (lambda X_train: np.vstack([X, U]), lambda X_train: np.vstack([U, X])):
+        leak.clear()
+        cross_val_score(scaling(rows), X, y, cv=KF, scoring="r2")
+        (f,) = leak.report()
+        assert [o.rows_seen for o in f.folds] == [60] * 5
+    leak.clear()
+    cross_val_score(scaling(lambda X_train: np.vstack([X_train, U])), X, y, cv=KF, scoring="r2")
+    cross_val_score(make_pipeline(StandardScaler(), scaling(np.asarray)), X, y, cv=KF, scoring="r2")
+    assert leak.report() == []
+
+
+def test_shuffled_copies_are_settled_by_all_folds_together(leak):
+    # With one 3-level feature, repeated training rows reach the counts of the whole data in
+    # about one fold in a hundred, so a single fold proves nothing.
+    rng, X, y = levels(300, 1, 0)
+    cross_val_score(scaling(lambda X_train: X[rng.permutation(300)]), X, y, cv=KF, scoring="r2")
+    (f,) = leak.report()
+    assert [(o.fold, o.rows_seen) for o in f.folds] == [(k, 60) for k in range(1, 6)]
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_training_rows_repeated_up_to_the_size_of_the_data_are_clean(leak, shuffled):
+    for seed in range(40):
+        rng, X, y = levels(300, 1, seed)
+
+        def rows(X_train):
+            filled = np.r_[X_train, X_train[rng.integers(0, len(X_train), 300 - len(X_train))]]
+            return rng.permutation(filled) if shuffled else filled
+
+        cross_val_score(scaling(rows), X, y, cv=KF, scoring="r2")
+    assert leak.report() == []
+
+
+@pytest.mark.parametrize("n_columns", [1, 2, 3, 4, 6])
+def test_bootstrap_oversampling_and_imputation_are_clean_on_part_of_the_data(leak, n_columns):
+    pytest.importorskip("imblearn")
+    from imblearn.over_sampling import RandomOverSampler
+    from imblearn.pipeline import make_pipeline as make_imb_pipeline
+
+    bagging = BaggingRegressor(KNeighborsRegressor(), n_estimators=2, random_state=0)
+    for seed in range(20):
+        rng, X, y = levels(301, n_columns, seed)
+        X_part, _, y_part, _ = train_test_split(X, y, random_state=seed)
+        gaps = np.where(rng.random(X_part.shape) < 0.08, np.nan, X_part)
+        labels = (y_part > 0.6).astype(int)
+        oversample = make_imb_pipeline(RandomOverSampler(random_state=seed), LogisticRegression())
+        cross_val_score(bagging, X_part, y_part, cv=KF)
+        cross_val_score(oversample, X_part, labels, cv=StratifiedKFold(5))
+        cross_val_score(make_pipeline(SimpleImputer(), StandardScaler(), Ridge()), gaps, y_part, cv=KF)
+    assert leak.report() == []
+
+
+def test_training_rows_repeated_in_a_fixed_order_are_clean(leak):
+    # A factorial design: four replicates of the training part, started over, look like all five.
+    design = np.array([[a, b, c] for a in range(3) for b in range(3) for c in range(2)], float)
+    X = np.tile(design, (5, 1))
+    y = np.random.default_rng(0).normal(size=len(X))
+    cross_val_score(scaling(lambda X_train: np.resize(X_train, X.shape)), X, y, cv=KF, scoring="r2")
+    assert leak.report() == []
+
+
+def test_fit_during_fold_on_test_rows_is_reported_after_an_imputer(leak):
+    for n_columns in (1, 3, 6):
+        rng, X, y = low_cardinality(n_columns)
+        X[rng.random(X.shape) < 0.08] = np.nan
+        leak.clear()
+        cross_val_score(make_pipeline(SimpleImputer(), peeking_ridge(X)), X, y, cv=KF, scoring="r2")
+        (f,) = leak.report()
+        assert f.estimator == "StandardScaler" and len(f.folds) == 5
 
 
 # --------------------------------------------------------------------------- user-defined

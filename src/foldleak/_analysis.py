@@ -10,6 +10,7 @@ from collections import Counter
 import numpy as np
 
 from . import _fingerprint as fp
+from . import _rows
 from ._callsite import UNKNOWN, CallSite, user_call_site
 from ._findings import Finding, FoldOverlap, LeakageError, LeakageWarning
 from ._instrument import fitted_state, is_stateless, readable_repr
@@ -545,7 +546,7 @@ def _removal(rec, a_test: Counter, a_train: Counter) -> Counter:
 # --------------------------------------------------------------------------- during folds
 
 
-def fold_context(X, train, test) -> FoldContext | None:
+def fold_context(X, y, train, test) -> FoldContext | None:
     if X is None or train is None or test is None:
         return None
     ev = STORE.evaluation_for(X)
@@ -555,6 +556,7 @@ def fold_context(X, train, test) -> FoldContext | None:
             return None
         ev = EvalContext(X, fps, [], "cross-validation", UNKNOWN)
         STORE.remember_evaluation(ev)
+    ev.y = y
     train = np.asarray(train)
     test = np.asarray(test)
     key = (len(train), test.tobytes())
@@ -576,6 +578,9 @@ def fold_context(X, train, test) -> FoldContext | None:
         test_counts=np.bincount(ev.inverse[test], minlength=m),
         all_counts=np.bincount(ev.inverse, minlength=m),
         train_fps=ev.fps[train],
+        train=train,
+        test=test,
+        ev=ev,
         n_features=fp.n_columns(X),
         fold=fold,
         n_folds=len(ev.splits),
@@ -587,77 +592,120 @@ def fold_context(X, train, test) -> FoldContext | None:
     return ctx
 
 
-_REPEATS_RULED_OUT = 1e-3
-
-
-def _chance_of_repeats(room, n_draws: int) -> float:
-    """Upper bound on the chance that ``n_draws`` random rows stay within ``room``.
-
-    ``room`` holds the most copies allowed of each value. The bound holds for
-    rows drawn independently with any probabilities per value, also the ones
-    that fit ``room`` best. With S_t(x) = sum of x**j / j! for j <= t and
-    expected counts x_v summing to s, the chance is at most
-    n! * prod_v S_t(x_v) / s**n for every s (Chernoff bound of the multinomial).
-    Taking s = n / mu and the largest S_t(x) * exp(-mu * x) for each value
-    removes the unknown probabilities; the best mu on a grid is used.
-    """
-    from scipy.special import gammaln, pdtr  # S_t(x) = exp(x) * pdtr(t, x)
-
-    t, cells = np.unique(room[room > 0], return_counts=True)
-    mu = np.linspace(0.02, 0.98, 49)[:, None]
-    mu = mu[pdtr(t, t / mu).min(axis=1) > 0]  # the rest would underflow
-    if len(mu) == 0:
-        return 1.0
-    low, high = np.zeros((len(mu), len(t))), t / mu
-    for _ in range(40):  # S_t(x) * exp(-mu * x) peaks where S_(t-1)(x) / S_t(x) = mu
-        x = (low + high) / 2
-        before_peak = pdtr(t - 1, x) > mu * pdtr(t, x)
-        low, high = np.where(before_peak, x, low), np.where(before_peak, high, x)
-    peaks = ((1 - mu) * x + np.log(pdtr(t, x))) @ cells
-    log_bounds = gammaln(n_draws + 1) + peaks + n_draws - n_draws * np.log(n_draws / mu[:, 0])
-    return float(np.exp(min(0.0, log_bounds.min())))
-
-
-def _training_copies(ctx: FoldContext, counts, pos) -> int | None:
-    """How often a fit can have held each training row, if it must also have held other rows.
+def _rows_beyond_repeats(ctx: FoldContext, values, counts, table):
+    """Test rows that a fit must have seen if its rows are not all repeated training rows.
 
     A fit on n rows that holds k copies of the training rows has n - k * n_train
-    rows left. If these are rows from outside the training part, no value occurs
-    more often than its k * train + outside copies. Repeated training rows
-    could stay within the same limits, but only by chance; None when that
-    chance is not negligible.
+    rows left. If these are other rows of ``table``, no value occurs more often
+    than its k * train + other copies. Repeated training rows could stay within
+    the same limits, but only by chance. Returns (test rows, that chance), or
+    None when the limits are broken.
     """
-    outside = np.maximum(ctx.all_counts - ctx.train_counts, 0)
+    names, inverse = np.unique(np.concatenate([values, table.fps]), return_inverse=True)
+    held = np.zeros(len(names), dtype=np.int64)
+    held[inverse[: len(values)]] = counts
+    evaluated = np.searchsorted(names, ctx.uniq)  # the table has every evaluated row
+    train, test = np.zeros_like(held), np.zeros_like(held)
+    train[evaluated], test[evaluated] = ctx.train_counts, ctx.test_counts
+    others = np.maximum(np.bincount(inverse[len(values) :], minlength=len(names)) - train, 0)
     n, n_train = int(counts.sum()), len(ctx.train_fps)
-    k = max(1, -((int(outside.sum()) - n) // n_train))
+    k = max(1, -((int(others.sum()) - n) // n_train))
     left = n - k * n_train
-    if left <= 0 or np.any(counts > k * ctx.train_counts[pos] + outside[pos]):
+    if left <= 0 or np.any(held > k * train + others):
         return None
-    return k if _chance_of_repeats(outside, left) < _REPEATS_RULED_OUT else None
+    seen = int(np.clip(held - k * train - (others - test), 0, test).sum())
+    return (seen, _rows.chance_of_repeats(others, left)) if seen else None
 
 
-def _test_rows_seen(ctx: FoldContext, values, counts, pos) -> tuple[int, int]:
+_MANY = 10
+
+
+def _test_rows_seen(ctx: FoldContext, X, fps, frame) -> tuple[int, int, dict]:
     """The fewest and the most test rows a fit inside a fold can have seen.
 
     More copies of a value than the training rows hold prove nothing by
     themselves: a bootstrap or an oversampler repeats training rows, and an
-    imputer can turn a training row into the value of a test row. What counts
-    is a test value that no training row has and no step of this split made,
-    a fit on exactly the evaluated data, copy for copy, or counts that repeats
-    of training rows cannot explain (``_training_copies``).
+    imputer can turn a training row into the value of a test row. Proof is:
+
+    - a test value that no training row has and no step of this split made;
+    - rows taken from data that existed before the fold, the evaluated data or
+      what it was taken from: the fit got that array, or a stretch of it row
+      for row (``_rows.seen_from``);
+    - row counts that repeated training rows cannot explain, but rows of that
+      data can (``_rows_beyond_repeats``).
+
+    Also returns the evidence that one fold alone does not settle, by table.
     """
-    test, train = ctx.test_counts[pos], ctx.train_counts[pos]
+    values, counts = np.unique(fps, return_counts=True)
+    pos = np.searchsorted(ctx.uniq, values)
+    evaluated = ctx.uniq[np.minimum(pos, len(ctx.uniq) - 1)] == values
+    test, train = np.zeros_like(counts), np.zeros_like(counts)
+    test[evaluated], train[evaluated] = ctx.test_counts[pos[evaluated]], ctx.train_counts[pos[evaluated]]
     if not np.any((test > 0) & (counts > train)):
-        return 0, 0
-    most = np.minimum(test, counts)
+        return 0, 0, {}
+    at_most = np.minimum(test, counts)
+    most = int(at_most.sum())
     made = np.isin(values, np.concatenate(ctx.made)) if ctx.made else np.zeros(len(values), dtype=bool)
-    if not made.any():
-        if np.array_equal(values, ctx.uniq) and np.array_equal(counts, ctx.all_counts):
-            return int(most.sum()), int(most.sum())
-        k = _training_copies(ctx, counts, pos)
-        if k is not None:
-            return int(np.clip(counts - k * train, 0, test).sum()), int(most.sum())
-    return int(most[(train == 0) & ~made].sum()), int(most.sum())
+    unseen = (test > 0) & (train == 0) & ~made
+    seen = int(at_most[unseen].sum())
+    if seen and not evaluated.all():
+        # Training rows changed by hand can equal a few of the test rows, not all of them.
+        n_unseen = np.count_nonzero((ctx.train_counts == 0) & (ctx.test_counts > 0))
+        if ctx.made_unknown or np.count_nonzero(unseen) < max(_MANY, n_unseen):
+            seen = 0
+
+    by_counts = not (ctx.made or ctx.made_unknown or _rows.in_training_order(fps, ctx.train_fps))
+    weak: dict = {}
+    arrays = None
+    table = _rows.evaluated_table(ctx.ev)
+    others = iter(())
+    while table is not None:
+        from_table, exact, chance = _rows.seen_from(ctx, table, X, fps)
+        if exact:
+            return from_table, from_table, {}
+        if chance >= _rows.RULED_OUT and by_counts:
+            beyond = _rows_beyond_repeats(ctx, values, counts, table)
+            if beyond is not None and beyond[1] < chance:
+                from_table, chance = beyond
+        if from_table > 0:
+            if chance < _rows.RULED_OUT:
+                return max(seen, from_table), most, {}
+            weak[id(table)] = (from_table, chance, most)
+        if arrays is None:
+            arrays = _rows.outside_arrays(frame)
+            others = _rows.outside_tables(ctx, arrays)
+        table = next(others, None)
+    if seen and _rows.only_unrelated(ctx, arrays, fps):
+        return 0, 0, {}
+    return seen, most, weak
+
+
+def _settled_by_folds(ctx: FoldContext, where, weak: dict) -> list:
+    """Combine the weak evidence of one line of code over the folds of an evaluation.
+
+    Repeated training rows may look like the whole data in one fold by chance,
+    not in every fold. Only if every fit of that line did, the chances are
+    multiplied. A fold whose test rows have the same values as those of the
+    fold before adds nothing: the same repeats, drawn with a fixed seed, would
+    fit both. Returns [(fold, test rows seen, most)], or [] if undecided.
+    """
+    with STORE.lock:
+        known = ctx.ev.weak.setdefault(where, {table: {} for table in weak})
+        for table, folds in list(known.items()):
+            if table not in weak:
+                del known[table]
+                continue
+            before = folds.get(ctx.fold)
+            if before is None or weak[table][1] > before[1]:
+                folds[ctx.fold] = (*weak[table], ctx.test_counts.tobytes())
+            chance, previous = 1.0, None
+            for _, by_chance, _, rows in folds.values():
+                if rows != previous:
+                    chance *= by_chance
+                previous = rows
+            if chance < _rows.RULED_OUT:
+                return [(fold, seen, most) for fold, (seen, _, most, _) in folds.items()]
+    return []
 
 
 def _rows_text(seen: int, most: int) -> str:
@@ -665,22 +713,20 @@ def _rows_text(seen: int, most: int) -> str:
     return f"at least {seen}" if seen < most else str(seen)
 
 
-def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallSite) -> None:
+def check_fit_in_fold(ctx: FoldContext, name, est, X, in_fps, y_passed, site: CallSite, frame) -> None:
     if len(in_fps) == 0:
         return
-    values, counts = np.unique(in_fps, return_counts=True)
-    pos = np.searchsorted(ctx.uniq, values)
-    if np.any(pos >= len(ctx.uniq)) or np.any(ctx.uniq[np.minimum(pos, len(ctx.uniq) - 1)] != values):
-        return  # not rows of the evaluated data (e.g. the input of a later pipeline step)
-    seen, most = _test_rows_seen(ctx, values, counts, pos)
-    if seen <= 0:
+    seen, most, weak = _test_rows_seen(ctx, X, in_fps, frame)
+    rows_by_fold = [(ctx.fold, seen, most)] if seen > 0 else []
+    if not rows_by_fold:
+        rows_by_fold = _settled_by_folds(ctx, (type(est).__name__, site), weak)
+    if not rows_by_fold or (name != "fit_resample" and is_stateless(est)):
         return
-    if name != "fit_resample" and is_stateless(est):
-        return
-    n_test = int(ctx.test_counts.sum())
+    fold, seen, most = rows_by_fold[0]
+    n_test = len(ctx.ev.splits[fold - 1][1]) if fold else len(ctx.test)
     supervised = y_passed or name == "fit_resample"
     tag = "supervised: the fit used y" if supervised else "unsupervised"
-    fold_text = f"fold {ctx.fold}" if ctx.fold is not None else "a fold"
+    fold_text = f"fold {fold}" if fold is not None else "a fold"
     message = (
         f"{type(est).__name__} fitted at {site.short} during {fold_text} of {ctx.evaluation} "
         f"saw {_rows_text(seen, most)} of the {n_test} rows in that test fold ({tag}). "
@@ -691,12 +737,15 @@ def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallS
         "# do not fit it on data captured from outside, such as a global array."
     )
     key = ("during", type(est).__name__, site, ctx.evaluation, ctx.evaluated_at)
-    overlap = FoldOverlap(ctx.fold or 0, seen, n_test)
+    overlaps = [
+        FoldOverlap(k or 0, rows, len(ctx.ev.splits[k - 1][1]) if k else n_test)
+        for k, rows, _ in rows_by_fold
+    ]
     with STORE.lock:
         existing = STORE.finding_index.get(key)
         if existing is not None:
-            if all(o.fold != overlap.fold for o in existing.folds):
-                existing.folds.append(overlap)
+            known = {o.fold for o in existing.folds}
+            existing.folds.extend(o for o in overlaps if o.fold not in known)
             return
     finding = Finding(
         estimator=type(est).__name__,
@@ -707,7 +756,7 @@ def check_fit_in_fold(ctx: FoldContext, name, est, in_fps, y_passed, site: CallS
         evaluated_at=ctx.evaluated_at.short,
         supervised=supervised,
         severity=_severity(supervised),
-        folds=[overlap],
+        folds=overlaps,
         n_folds=ctx.n_folds,
         message=message,
         fix=fix,

@@ -194,15 +194,23 @@ stateful fit that saw test rows.
 split is being trained in this process, any fit (at any depth) on rows of the evaluated data is
 checked against that split's test rows. A `Pipeline` fitted on the training rows is fine; an
 estimator whose `fit` secretly fits a scaler on a global `X` is reported as
-`fitted-during-evaluation`. Such a fit is reported in three cases: it got a test row whose values
-no training row has; it got exactly the evaluated data, copy for copy; or it got more rows than the
-training part has, and repeated training rows cannot explain them. In the last case every value
-occurs at most as often as in the training rows (or a whole number of copies of them) plus the rows
-outside the training part, and randomly repeated training rows would stay within those limits with
-a probability below 0.001, whatever the chance of each value to be repeated. Extra copies of
-training rows (the bootstrap of `BaggingRegressor`, `RandomOverSampler` in a pipeline) and training
-rows that a step of the pipeline turned into the values of a test row (an imputer on integer-coded
-data) are not evidence of a leak and are not reported.
+`fitted-during-evaluation`. Equal values alone prove nothing: a bootstrap (`BaggingRegressor`) or
+an oversampler repeats training rows, an imputer can turn a training row into the values of a test
+row, and a separate data set can hold equal rows. A fit is reported when one of these holds:
+
+- It got a test row whose values no training row has and no step of the pipeline made.
+- It got data that existed before the fold: the evaluated data, or a larger array the evaluated
+  rows were taken from. foldleak recognises the array itself, a view of it, rows taken from it by
+  `train_test_split`, `shuffle` or `resample` of scikit-learn, and a copy of it or of a stretch of
+  it, also next to the training rows or other data, by its row order. Larger arrays are looked for
+  among the variables of your script and of the functions that are running.
+- Its row counts fit training rows plus other rows of such data, and randomly repeated training
+  rows would fit them with a probability below 0.0001, whatever the chance of each value to be
+  repeated.
+
+Agreement by coincidence must be less likely than 0.0001 in the last two cases as well. When one
+fold cannot settle that, the folds are taken together: repeated training rows may look like the
+whole data in one fold, not in all of them.
 
 **Resampling.** Oversampling before cross-validation is reported when, in a split, test rows have
 copies among the training rows (`RandomOverSampler`), or synthetic rows sit on one side and rows
@@ -218,8 +226,10 @@ have been used: rows of the classes the resampler grew, never rows of the other 
 - Lineage follows row values. Any change to a row outside an instrumented transformer breaks the
   chain at that point: selecting columns (`Xs[:, :10]`), stacking with other features, rounding.
   Reordering rows is fine.
-- Rows are identified by value. A transformer fitted on another dataset that happens to contain
-  rows identical to the evaluated ones is treated as having seen them.
+- Rows are identified by value. A transformer fitted before the evaluation on another dataset that
+  happens to contain rows identical to the evaluated ones is treated as having seen them. The same
+  holds inside a fold, unless the other dataset is a variable of your script that foldleak can
+  tell apart from the evaluated data.
 - Not covered: leaks through predictions used as features (stacking, target encoding written by
   hand), `partial_fit`, objects that do not inherit from `BaseEstimator` (or from
   `TransformerMixin` before `enable()`), undersamplers that only drop rows, and leaks that are not
@@ -243,21 +253,30 @@ have been used: rows of the classes the resampler grew, never rows of the other 
   evaluated, only the rows the transformer changed are counted.
 - Fits inside folds are only checked when the folds run in the same process (`n_jobs=None` or a
   threading backend). The main check before the folds always runs.
-- A fit inside a fold can be missed when every test row it saw has an exact copy among the training
-  rows, because the training rows, repeated, could give the same values. It is still reported when
-  the row counts rule that out (see "Fits during a fold"). That takes nearly all rows outside the
-  training part and enough different rows. With 300 rows of 3-level features and 5 folds, a scaler
-  fitted on all rows but the first 10 is reported with 3 or more features and missed with 1 or 2;
-  on all but one row it is missed only with 1 feature. Always missed on such data: a fit on no more
-  rows than the training part has, on a bootstrap of the whole data, or on two copies of it, and,
-  after a step of the same pipeline has imputed or resampled rows, a fit on the whole evaluated
-  data. If only some of the test rows have copies, the others still give a finding.
-- Training rows repeated in a fixed pattern instead of at random can reach the row counts of the
-  whole data when the data is balanced (a factorial design with replicates); a fit inside a fold on
-  them is then reported although it saw no test row. Random repeats can do the same by chance when
-  they bring the training part to exactly the size of the whole data and the rows take only a few
-  different values (3 of 20 simulated data sets with a single 3-level feature, none with two or more
-  features).
+- A fit inside a fold is missed when every test row it saw has an exact copy among the training
+  rows and neither the origin nor the order nor the number of its rows gives it away. On such data
+  (few different rows: a few yes/no or 3-level features) these are missed:
+  - a fit on a random part or a bootstrap of the data made without scikit-learn's `resample`, such
+    as `X[rng.integers(0, n, n)]`. In simulations it was never reported with 300 rows of up to
+    three 3-level features or 1,000 rows of six yes/no features, and always with 300 rows of three
+    10-level features, where some test rows have no copy.
+  - a fit on a larger array when the evaluated rows were picked from it in random order by your own
+    code and nothing shows that: not the row numbers or mask, not a second array with the remaining
+    rows, not labels that differ from row to row. It takes few different rows, up to about 30 with
+    class labels. `train_test_split`, slices, masks and DataFrames with their index are recognised.
+  - with one yes/no feature, or one 3-level feature and about 60 rows or fewer, some fits on
+    shuffled or incomplete copies of the data, or on a copy next to other data; with any few
+    different rows, a fit on shuffled data after a step of the pipeline imputed or resampled rows.
+  - some copies of data whose rows are sorted or repeat in a fixed order (a factorial design with
+    its replicates in the same order), mostly two copies in a row or a copy next to other data. The
+    array itself and views of it are still recognised.
+- A few test rows among other data and training rows are missed: when a fit got rows that are not
+  in the evaluated data, test rows without a copy in the training part count only if the fit got
+  all of them and there are at least 10, or if the order of the rows shows where they come from.
+- A coincidence of less than 1 in 10,000 is taken as proof, so a false report is possible but
+  rare. The likeliest case is a model that fills its training rows up with random repeats to
+  exactly the size of the evaluated data, on a single yes/no feature: 1 false report in 15,600
+  simulated evaluations of such models on 20 to 200 rows of one feature with 2 or 3 values.
 - foldleak keeps references to the inputs of transformer fits (for re-fitting) and one lineage
   entry per transformed row; `foldleak.clear()` releases them.
 - Overhead: `benchmarks/overhead.py` times a grid search over a three-step pipeline (20

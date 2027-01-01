@@ -296,8 +296,9 @@ def _needs_full_check(ctx, X) -> bool:
 
     No full check is needed when the fit got exactly the split's training rows
     (same length and the sampled rows equal the training rows at the same
-    positions), or when sampled rows are not rows of the evaluated data at all
-    (for example the input of a later pipeline step).
+    positions), or when none of the sampled rows is a row of the evaluated data
+    (for example the input of a later pipeline step). The sample is dense
+    enough to hit the evaluated data if they are only a part of the fit input.
     """
     ncols = fp.n_columns(X)
     if ctx.n_features is not None and ncols is not None and ncols != ctx.n_features:
@@ -305,13 +306,14 @@ def _needs_full_check(ctx, X) -> bool:
     n = fp.n_rows(X)
     if not n:
         return False
-    pos = np.unique(np.linspace(0, n - 1, min(_SAMPLE, n)).astype(np.intp))
+    size = max(_SAMPLE, 2 * n // len(ctx.ev.fps) + 1)
+    pos = np.unique(np.linspace(0, n - 1, min(size, n)).astype(np.intp))
     sample = fp.fingerprints(fp.take_rows(X, pos), use_cache=False)
     if sample is None:
         return True
     if n == len(ctx.train_fps) and np.array_equal(sample, ctx.train_fps[pos]):
         return False
-    return bool(np.all(_evaluated(ctx, sample)))
+    return bool(np.any(_evaluated(ctx, sample)))
 
 
 def _fit_in_fold(name, est, bound, args, kwargs):
@@ -323,7 +325,8 @@ def _fit_in_fold(name, est, bound, args, kwargs):
             in_fps = fp.fingerprints(X)
     except Exception as exc:
         internal_error("screening a fit inside a fold", exc)
-    site = user_call_site(sys._getframe(1)) if in_fps is not None else None
+    frame = sys._getframe(1)
+    site = user_call_site(frame) if in_fps is not None else None
     y = _arg(args, kwargs, 1, "y")
     out = _call_nested(bound, args, kwargs)
     if in_fps is not None:
@@ -331,7 +334,7 @@ def _fit_in_fold(name, est, bound, args, kwargs):
         from ._findings import LeakageError
 
         try:
-            check_fit_in_fold(ctx, name, est, in_fps, y is not None, site)
+            check_fit_in_fold(ctx, name, est, X, in_fps, y is not None, site, frame)
         except LeakageError:
             raise
         except Exception as exc:
@@ -360,6 +363,7 @@ def _note_made_rows(ctx, name, X, out) -> None:
     pos = np.unique(np.linspace(0, n - 1, min(_MADE_SAMPLE, n)).astype(np.intp))
     sample = fp.fingerprints(fp.take_rows(out, pos), use_cache=False)
     if sample is None or not _evaluated(ctx, sample).any():
+        ctx.made_unknown = True
         return
     in_fps = fp.fingerprints(X)
     out_fps = fp.fingerprints(out, use_cache=False)

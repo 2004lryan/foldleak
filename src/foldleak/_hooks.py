@@ -115,7 +115,7 @@ def _run_in_fold(name, args, kwargs):
         a = _bind(name, args, kwargs)
         from ._analysis import fold_context
 
-        ctx = fold_context(a.get("X"), a.get("train"), a.get("test"))
+        ctx = fold_context(a.get("X"), a.get("y"), a.get("train"), a.get("test"))
     except Exception as exc:
         from ._errors import internal_error
 
@@ -139,15 +139,29 @@ def _fit_and_predict(*args, **kwargs):
     return _run_in_fold("_fit_and_predict", args, kwargs)
 
 
+def _safe_indexing(X, indices, *, axis=0):
+    """Note which rows train_test_split, shuffle and resample take."""
+    from sklearn.utils import _safe_indexing as original
+
+    out = original(X, indices, axis=axis)
+    if STORE.enabled and not LOCAL.suspended and axis == 0 and fp.n_columns(out) is not None:
+        rows = np.asarray(indices)
+        if rows.dtype.kind in "iu" and len(out.shape) == 2:
+            STORE.set_taken(out, X, rows)
+    return out
+
+
 # (module, attribute, hook, required). Older scikit-learn versions call check_cv from the
 # halving-search module as well; newer ones do not have it there.
 _TARGETS = (
-    ("_validation", "check_cv", check_cv, True),
-    ("_search", "check_cv", check_cv, True),
-    ("_search_successive_halving", "check_cv", check_cv, False),
-    ("_validation", "_fit_and_score", _fit_and_score, True),
-    ("_search", "_fit_and_score", _fit_and_score, True),
-    ("_validation", "_fit_and_predict", _fit_and_predict, True),
+    ("model_selection._validation", "check_cv", check_cv, True),
+    ("model_selection._search", "check_cv", check_cv, True),
+    ("model_selection._search_successive_halving", "check_cv", check_cv, False),
+    ("model_selection._validation", "_fit_and_score", _fit_and_score, True),
+    ("model_selection._search", "_fit_and_score", _fit_and_score, True),
+    ("model_selection._validation", "_fit_and_predict", _fit_and_predict, True),
+    ("model_selection._split", "_safe_indexing", _safe_indexing, False),
+    ("utils._indexing", "_safe_indexing", _safe_indexing, False),
 )
 _INSTALLED: list = []
 
@@ -160,7 +174,7 @@ def install() -> None:
     missing = []
     for mod_name, attr, hook, required in _TARGETS:
         try:
-            module = importlib.import_module(f"sklearn.model_selection.{mod_name}")
+            module = importlib.import_module(f"sklearn.{mod_name}")
         except ImportError:
             module = None
         current = getattr(module, attr, None)
@@ -168,7 +182,7 @@ def install() -> None:
             continue
         if current is None:
             if required:
-                missing.append(f"sklearn.model_selection.{mod_name}.{attr}")
+                missing.append(f"sklearn.{mod_name}.{attr}")
             continue
         _ORIGINALS.setdefault(attr, current)
         setattr(module, attr, hook)

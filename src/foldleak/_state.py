@@ -58,6 +58,9 @@ class FoldContext:
     test_counts: np.ndarray
     all_counts: np.ndarray  # copies among all evaluated rows, in the split or not
     train_fps: np.ndarray  # fingerprints of the training rows, in split order
+    train: np.ndarray  # row numbers of the training rows in the evaluated data
+    test: np.ndarray
+    ev: "EvalContext"
     n_features: int | None
     fold: int | None
     n_folds: int
@@ -65,6 +68,7 @@ class FoldContext:
     evaluated_at: CallSite
     # Fingerprints of rows that transformers and resamplers made while this split was trained.
     made: list = field(default_factory=list)
+    made_unknown: bool = False  # a step made rows that were not compared with the evaluated data
 
 
 @dataclass
@@ -77,6 +81,11 @@ class EvalContext:
     uniq: np.ndarray | None = None
     inverse: np.ndarray | None = None
     folds: dict = field(default_factory=dict)  # (len(train), test bytes) -> FoldContext
+    y: Any = None
+    table: Any = None  # the evaluated rows as a table, see _rows.Table
+    # id(array) -> (weak reference, Table or None) for arrays that could hold the evaluated rows
+    tables: dict = field(default_factory=dict)
+    weak: dict = field(default_factory=dict)  # see _analysis._settled_by_folds
 
 
 @dataclass
@@ -94,6 +103,9 @@ class Store:
     # id(output object) -> (weak reference, {fingerprint: record ids}) for rows that passed
     # through those fitted objects unchanged; valid only while that very object is alive.
     passthrough: dict = field(default_factory=dict)
+    # id(array) -> (weak reference, weak reference to the array its rows were taken from, row
+    # numbers) for the results of train_test_split, shuffle and resample.
+    taken: dict = field(default_factory=dict)
     counter: Any = field(default_factory=lambda: itertools.count(1))
 
     def clear(self) -> None:
@@ -105,6 +117,7 @@ class Store:
             self.finding_index.clear()
             self.evaluations.clear()
             self.passthrough.clear()
+            # ``taken`` stays: it holds no data and says nothing about fits.
 
     def next_id(self) -> int:
         return next(self.counter)
@@ -136,13 +149,31 @@ class Store:
         key = id(obj)
         with self.lock:
             self.passthrough[key] = (ref, mapping)
-        weakref.finalize(obj, self._drop_passthrough, key, ref)
+        weakref.finalize(obj, self._drop, self.passthrough, key, ref)
 
-    def _drop_passthrough(self, key, ref) -> None:
+    def _drop(self, entries, key, ref) -> None:
         with self.lock:
-            entry = self.passthrough.get(key)
+            entry = entries.get(key)
             if entry is not None and entry[0] is ref:
-                del self.passthrough[key]
+                del entries[key]
+
+    def set_taken(self, obj, source, rows) -> None:
+        try:
+            ref, source_ref = weakref.ref(obj), weakref.ref(source)
+        except TypeError:
+            return
+        key = id(obj)
+        with self.lock:
+            self.taken[key] = (ref, source_ref, rows)
+        weakref.finalize(obj, self._drop, self.taken, key, ref)
+
+    def taken_from(self, obj):
+        """(the array, the row numbers) that the rows of ``obj`` were taken from, or None."""
+        entry = self.taken.get(id(obj))
+        if entry is None or entry[0]() is not obj:
+            return None
+        source = entry[1]()
+        return None if source is None else (source, entry[2])
 
     def passthrough_for(self, obj) -> dict:
         entry = self.passthrough.get(id(obj))
