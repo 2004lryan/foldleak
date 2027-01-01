@@ -2,11 +2,12 @@
 
 Each model fits a scaler inside its own fit() on the rows named in the table.
 Every cell counts the evaluations with a `fitted-during-evaluation` finding
-among 20 (--seeds) simulated data sets with 60, 300 and 1,000 rows. Values are
-drawn evenly, the evaluation is a 5-fold cross_val_score unless the table says
-otherwise.
+among 20 simulated data sets with 60, 300 and 1,000 rows. Values are drawn
+evenly, the evaluation is a 5-fold cross_val_score unless the table says
+otherwise. SelectKBest before cross-validation is counted as well.
 
-    python benchmarks/repeated_rows.py [--seeds 20] [--only leaky|correct]
+    python benchmarks/repeated_rows.py [--seeds 20] [--only leaky|correct|selection]
+        [--rows 60 300 1000] [--data 3x5 ...]     (columns x levels)
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import warnings
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator
+from sklearn.feature_selection import SelectKBest, chi2
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import KFold, LeaveOneOut, ShuffleSplit, cross_val_score, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -163,10 +166,16 @@ def filled_shuffled(X, y, rng, seed):
     evaluate(lambda A: rng.permutation(fill(gaps, lambda A: np.nanmedian(A, axis=0))), gaps, y)
 
 
-def few_test_rows(X, y, rng, seed):
+def first_test_rows(X, y, rng, seed):
     splits = list(KFold(5).split(X))
     fold = iter(splits)
     evaluate(lambda A: np.r_[A, X[next(fold)[1][:5]]], X, y, splits)
+
+
+def few_test_rows(X, y, rng, seed):
+    splits = list(KFold(5).split(X))
+    fold = iter(splits)
+    evaluate(lambda A: np.r_[A, X[rng.permutation(next(fold)[1])[:5]]], X, y, splits)
 
 
 def sorted_data_twice(X, y, rng, seed):
@@ -201,6 +210,29 @@ def sampled_table(X, y, rng, seed):
     evaluate(lambda A: table[features], part[features], part["target"])
 
 
+def as_table(X, **others):
+    table = pd.DataFrame(X).add_prefix("x")
+    return table.assign(**others), list(table.columns)
+
+
+def split_and_reset(X, y, rng, seed):
+    table, features = as_table(X + 1, target=y)  # + 1: X is still a variable of the caller
+    train, _ = train_test_split(table, random_state=seed)
+    train = train.reset_index(drop=True)
+    evaluate(lambda A: table[features], train[features], train["target"])
+
+
+def split_values(X, y, rng, seed):
+    table, features = as_table(X + 1, site=rng.integers(0, 3, len(X)), ward=rng.integers(0, 9, len(X)), target=y)
+    part, _, target, _ = train_test_split(table[features].to_numpy(), table["target"].to_numpy(), random_state=seed)
+    evaluate(lambda A: table[features].to_numpy(), part, target)
+
+
+def shuffled_with_other(X, y, rng, seed):
+    other = X[rng.integers(0, len(X), len(X) // 2)]
+    evaluate(lambda A: rng.permutation(np.r_[X, other]), X, y)
+
+
 LEAKY = {
     "`X` and other rows": whole_and_other,
     "`X`, gaps (10%) filled with the median": filled,
@@ -209,6 +241,7 @@ LEAKY = {
     "`X` shuffled": shuffled,
     "`X` sorted": sorted_rows,
     "`X` shuffled, next to other rows": shuffled_and_other,
+    "`X` and other rows, shuffled together": shuffled_with_other,
     "`X` twice, shuffled": two_shuffled,
     "`X` shuffled, after a `SimpleImputer` (5% gaps)": shuffled_after_imputer,
     "`X` shuffled, 2 folds": shuffled_two_folds,
@@ -225,7 +258,10 @@ LEAKY = {
     "`X[::2].copy()`": every_second,
     "the rows of one class, `X[y == 1]`": one_class,
     "larger array, 75% of it picked at random and evaluated": picked,
-    "training rows and 5 of the test rows": few_test_rows,
+    "`df[features]`, `train` from `train_test_split(df)` evaluated after `reset_index`": split_and_reset,
+    "`df[features].to_numpy()`, 75% of it from `train_test_split` evaluated, 3 other columns in `df`": split_values,
+    "training rows and the first 5 test rows": first_test_rows,
+    "training rows and 5 test rows picked at random": few_test_rows,
     "`X`, gaps (10%) filled with the median, shuffled": filled_shuffled,
     "sorted `X`, copied": sorted_data_copied,
     "sorted `X`, twice in a row": sorted_data_twice,
@@ -264,6 +300,16 @@ def other_data(X, y, rng, seed):
     evaluate(lambda A: other, X, y)
 
 
+def other_table(X, y, rng, seed):
+    other, features = as_table(draw_like(X, rng), target=y)
+    evaluate(lambda A: other[features], as_table(X)[0], y)
+
+
+def other_rows(X, y, rng, seed):
+    other = draw_like(np.r_[X, X], rng)
+    evaluate(lambda A: other[rng.permutation(len(other))[: len(X)]], X, y)
+
+
 def other_data_unseen(X, y, rng, seed):
     def load():
         return draw_like(X, np.random.default_rng([seed, 1]))
@@ -273,6 +319,10 @@ def other_data_unseen(X, y, rng, seed):
 
 def columns_apart(X, y, rng, seed):
     evaluate(lambda A: rng.permuted(A, axis=0), X, y)
+
+
+def columns_reversed(X, y, rng, seed):
+    evaluate(lambda A: A[:, ::-1], X, y)
 
 
 def columns_sorted(X, y, rng, seed):
@@ -289,9 +339,12 @@ CORRECT = {
     "training rows clipped at the 10% and 90% quantiles": clipped,
     "training rows clipped and shuffled": clipped_shuffled,
     "other data of the same size, a variable of the script": other_data,
+    "`other[features]`, `other` a table of the same size with the target": other_table,
+    "`other[rows]`, half of a larger array of other data": other_rows,
     "other data of the same size, made inside `fit`": other_data_unseen,
     "training rows, each column shuffled by itself": columns_apart,
     "training rows, each column sorted by itself": columns_sorted,
+    "training rows, columns in reverse order": columns_reversed,
 }
 
 
@@ -307,22 +360,43 @@ def reported(run, n_columns, n_levels, n_rows, seeds):
     return count
 
 
+def selected_before(n_rows, n_columns, n_kept, seeds):
+    """Evaluations with a finding when SelectKBest keeps a few yes/no columns before cross-validation."""
+    count = 0
+    for seed in range(seeds):
+        rng = np.random.default_rng([seed, n_rows, n_columns])
+        X = rng.integers(0, 2, size=(n_rows, n_columns))
+        y = (rng.random(n_rows) < 0.4).astype(int)
+        foldleak.clear()
+        kept = SelectKBest(chi2, k=n_kept).fit_transform(X, y)
+        cross_val_score(LogisticRegression(), kept, y, cv=5)
+        count += bool(foldleak.report())
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", type=int, default=20)
-    parser.add_argument("--only", choices=["leaky", "correct"])
+    parser.add_argument("--only", choices=["leaky", "correct", "selection"])
+    parser.add_argument("--rows", type=int, nargs="+", default=ROWS)
+    parser.add_argument("--data", nargs="+", help="columns x levels, such as 3x5")
     args = parser.parse_args()
+    data = {name: tuple(map(int, name.split("x"))) for name in args.data} if args.data else DATA
     warnings.simplefilter("ignore")
     foldleak.enable(action="record")
     for title, ways in (("leaky", LEAKY), ("correct", CORRECT)):
         if args.only not in (None, title):
             continue
-        print(f"\nReported of {args.seeds} at {' / '.join(map(str, ROWS))} rows, {title} models\n")
-        print("| The scaler is fitted on | " + " | ".join(DATA) + " |")
-        print("| --- " * (len(DATA) + 1) + "|")
+        print(f"\nReported of {args.seeds} at {' / '.join(map(str, args.rows))} rows, {title} models\n")
+        print("| The scaler is fitted on | " + " | ".join(data) + " |")
+        print("| --- " * (len(data) + 1) + "|")
         for name, run in ways.items():
-            cells = [" / ".join(str(reported(run, *shape, n, args.seeds)) for n in ROWS) for shape in DATA.values()]
+            cells = [" / ".join(str(reported(run, *shape, n, args.seeds)) for n in args.rows) for shape in data.values()]
             print(f"| {name} | " + " | ".join(cells) + " |", flush=True)
+    if args.only in (None, "selection"):
+        print(f"\nReported of {args.seeds}, SelectKBest on yes/no columns before cross-validation\n")
+        for n, p, k in ((100, 1000, 3), (200, 50, 5), (500, 100, 5), (1000, 100, 8)):
+            print(f"{n} rows, {k} of {p} columns kept: {selected_before(n, p, k, args.seeds)}", flush=True)
 
 
 if __name__ == "__main__":
